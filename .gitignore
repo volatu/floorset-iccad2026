@@ -25,6 +25,11 @@ venv/
 env/
 .env/
 contest_venv/
+.venv/
+
+# Local data subsets (regenerate with experiments/make_subset.py)
+LiteTensorDataSubset/
+LiteTensorData/
 
 # Jupyter
 .ipynb_checkpoints/

@@ -1,0 +1,128 @@
+# FloorSet 课程项目 — 文档与复现索引
+
+> VLSI CAD（林亦波）课程项目 · FloorSet / ICCAD 2026 Problem C
+> 上游官方仓库：[IntelLabs/FloorSet](https://github.com/IntelLabs/FloorSet)
+
+本仓库在官方 FloorSet 代码之上加入我们的方法：**模仿学习位置先验 + 构造式打包 + SA 精修**。
+本文件是项目入口：环境、数据、复现命令、实验结果与文档索引。
+
+---
+
+## 1. 问题概述
+
+- **任务**：固定轮廓（fixed-outline）软模块布图。给定 21–120 个块（面积、连接、引脚、
+  约束），输出每块的 `(x, y, w, h)`。
+- **硬约束**（违反 → cost 10.0）：无重叠、preplaced 不动、fixed 尺寸、grouping、
+  multi-instantiation（MIB）、boundary。
+- **软约束**：面积最小化、线长（HPWL）最小化。
+- **评分**：
+  `cost = (1 + 0.5·(HPWL_gap + Area_gap)) · exp(2·V_rel) · max(0.7, R^0.3)`，
+  gap 相对 GT 归一化；总分按 `e^(n/12)` 加权。
+
+## 2. 仓库结构
+
+```
+FloorSet/
+├── docs/                      # 本文档目录（项目入口）
+│   ├── README.md              # 本文件
+│   ├── FloorSet初步调研.md     # 题目/评分/实验记录与审计
+│   ├── 项目计划.md             # 路线图与 A/B 轨分工
+│   └── Project思考.md          # 选题思考过程记录
+├── iccad2026contest/
+│   ├── iccad2026_evaluate.py  # 官方评测框架
+│   ├── optimizer_template.py  # 官方 B*-tree SA 模板（L1）
+│   ├── my_optimizer.py        # v1：模仿学习 + skyline 打包
+│   ├── my_optimizer_v2.py     # v2：+ cluster 宏块打包 + SA 精修
+│   └── my_optimizer_v3.py     # v3：搜索侧探索（默认退回 v2）
+├── ml_baseline/               # GNN 位置预测（模型/训练/评测）
+│   ├── model.py               # 手写 2 层图卷积（无 PyG）
+│   ├── train.py               # 模仿学习训练
+│   ├── holdout_eval.py        # held-out 调参评估
+│   └── model.pt               # 训练好的 checkpoint（77KB）
+├── experiments/               # 数据分析 / 审计脚本
+│   ├── inspect_cases.py
+│   ├── interface_pilot.py
+│   ├── leakage_audit.py
+│   ├── recompute_runtime.py
+│   └── make_subset.py         # 训练子集复现（流式抽取 HF 数据）
+├── LiteTensorDataTest/        # 官方验证集（100 案例，随仓库提供）
+└── requirements.txt
+```
+
+## 3. 环境准备
+
+本项目使用 [`uv`](https://docs.astral.sh/uv/) 管理环境：
+
+```bash
+cd FloorSet
+uv venv --python 3.12
+uv pip install -r requirements.txt
+```
+
+## 4. 数据准备
+
+- **验证集**：`LiteTensorDataTest/`（100 案例）随仓库提供，评测直接可用。
+- **训练子集**：仓库**不含**（约 2.1GB），需按需生成到 `LiteTensorDataSubset/`：
+  ```bash
+  .venv/bin/python experiments/make_subset.py
+  ```
+  该脚本从 HuggingFace `IntelLabs/FloorSet` 流式抽取官方 `LiteTensorData_v2.tar.gz`
+  中的 `floorset_lite/worker_*/layouts*.th`，只落盘选定的 worker/分片，得到
+  `train.py` 期望的目录结构。也可直接运行官方 `lite_dataset.py::download_dataset`
+  下载完整数据集（约 GB 级，体积大）。
+
+## 5. 复现命令
+
+```bash
+# 重训 GNN（约 14 分钟 CPU；写出 ml_baseline/model.pt）
+.venv/bin/python ml_baseline/train.py --max-samples 12000 --epochs 80 --time-budget 2100
+
+# 评测（在 iccad2026contest/ 下运行）
+cd iccad2026contest
+../.venv/bin/python iccad2026_evaluate.py --evaluate my_optimizer.py    --save-solutions
+../.venv/bin/python iccad2026_evaluate.py --evaluate my_optimizer_v2.py --save-solutions
+../.venv/bin/python iccad2026_evaluate.py --evaluate my_optimizer_v3.py --save-solutions
+```
+
+> `*_solutions.json` 为冻结解，可用于 `--score` 复算审计（不重新跑搜索）。
+
+## 6. 实验结果（100 案例验证集，RuntimeFactor=1.0 本地）
+
+| 指标 | v1（模仿+打包） | v2（+cluster+SA） | v3（默认=v2） |
+|---|---|---|---|
+| 本地 Total Score | 3.2591 | **2.5063** | 2.5064 |
+| beta-median Total Score（真实运行时） | **2.2814** | 3.6380 | 3.6430 |
+| 可行率 | 100/100 | 100/100 | 100/100 |
+| 平均 cost (min/med/max) | 3.319 (2.06/3.21/5.34) | 2.656 (1.89/2.63/4.75) | 2.648 |
+| 平均 runtime | 0.27 s | 9.12 s | 9.16 s |
+| V_rel（soft） | 0.281 | 0.148 | — |
+
+- 官方 baseline（`optimizer_template.py`）Total Score 10.0 / 可行 0/100。
+- beta 场下 v1（速度封顶 0.7）反而总分第一：SA 的 9s 被运行时惩罚吃掉。
+
+## 7. 关键发现（供后续工作）
+
+1. **代理与官方目标反向（v2 的真实 blocker）**：SA 内部代理改善时官方 cost 变差
+   （代理 1.92<2.30 vs 官方 4.07>3.47）→ 任何搜索侧增量改进都被随机化。**必须先修
+   代理对齐**（exp 惩罚、gap clamp、增量评估）。
+2. **GT 长宽比不可预测**（soft 块 `corr(log area) = −0.08`）：形状参数只能靠搜索，
+   不能靠预测。
+3. **MIB 结构性地板**：grouping 组内面积中位差 140% → 无法满足 1% 面积硬约束，
+   产生 V_rel≈0.086 的不可约地板。
+4. **速度主导 beta 场**：真实运行时中位数仅 0.6–1.1s/案例，SA 的秒级耗时被重罚。
+5. **分界面富集为真、奖励形态已证伪**：top-10% 权重 b2b 边有 61.5% 真正邻接，但
+   在 SA 里奖励"共享边"并未改善官方 cost（v3 Arm C 回退）。
+
+## 8. 路线与分工
+
+- **搜索 / 工程侧**：构造式打包、SA 精修、评估器对齐、速度优化。
+- **模型 / 数据侧**：GNN 位置倾向预测、训练与特征调参。
+- 详见 `项目计划.md`。
+
+## 9. 文档索引
+
+| 文档 | 内容 |
+|---|---|
+| [`FloorSet初步调研.md`](./FloorSet初步调研.md) | 题目、评分、全部实验记录与审计 |
+| [`项目计划.md`](./项目计划.md) | 路线图、A/B 轨分工 |
+| [`Project思考.md`](./Project思考.md) | 选题决策过程记录 |

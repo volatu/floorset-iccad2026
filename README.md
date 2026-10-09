@@ -1,3 +1,15 @@
+<!-- 课程项目导引：以下为 upstream 官方 README，课程项目说明见 docs/ -->
+> **课程项目说明（VLSI CAD Fall 2026）**
+> 本仓库基于 [IntelLabs/FloorSet](https://github.com/IntelLabs/FloorSet)，用于 ICCAD 2026
+> Problem C 的课程项目，在官方代码上加入我们的方法（模仿学习位置先验 + 构造式打包 +
+> SA 精修）。**项目文档、环境/数据准备、复现步骤与实验结论见
+> [`docs/README.md`](./docs/README.md)。**
+>
+> 目录说明：`docs/` 项目文档 · `ml_baseline/` 我们的 GNN 位置预测 · `experiments/`
+> 分析与数据复现脚本 · `iccad2026contest/my_optimizer{,_v2,_v3}.py` 我们的布图求解器。
+
+---
+
 ### FloorSet - a VLSI Floorplanning Dataset with Design Constraints of Real-World SoCs
 
 ## ICCAD 2026 Contest
