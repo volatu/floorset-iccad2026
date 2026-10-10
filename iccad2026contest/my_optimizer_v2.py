@@ -71,6 +71,14 @@ _PROXY_MODE = os.environ.get("FLOORSET_PROXY", "gt")
 # =========================================================================
 FLOORSET_GROUPING_REPAIR = os.environ.get("FLOORSET_GROUPING_REPAIR", "1")
 
+# =========================================================================
+# cluster 零间隙刚性单元开关（移植自 v3 的 _shelf_unit 机制；默认开启）。
+# "1"   —— 构造层把每个 cluster(成员>=2) 的成员先排成零间隙 shelf 刚体，
+#           整体放入 band/skyline 流程，SA 期间刚体成员禁止被单块 move 拆散；
+# "0"   —— 完全回退到本开关引入前的行为。
+# =========================================================================
+FLOORSET_V2_RIGID_CLUSTER = os.environ.get("FLOORSET_V2_RIGID_CLUSTER", "1")
+
 
 # =============================================================================
 # proxy terms (mirror official evaluate_solution semantics)
@@ -158,6 +166,19 @@ def _hpwl(cx, cy, bi, bj, bw, pi, pli, pw, ppx, ppy):
 def _bbox_area(x, y, w, h):
     return float((x.max() + w[x.argmax()] - x.min())
                  * (y.max() + h[y.argmax()] - y.min())) if len(x) else 0.0
+
+
+def _has_overlap(x, y, w, h):
+    """True if any pair of rectangles overlaps with positive area."""
+    n = len(x)
+    if n <= 1:
+        return False
+    x1, y1 = x + w, y + h
+    ox = np.minimum(x1[:, None], x1[None, :]) - np.maximum(x[:, None], x[None, :])
+    oy = np.minimum(y1[:, None], y1[None, :]) - np.maximum(y[:, None], y[None, :])
+    ov = (ox > 1e-6) & (oy > 1e-6)
+    np.fill_diagonal(ov, False)
+    return bool(ov.any())
 
 
 # =============================================================================
@@ -362,6 +383,34 @@ class MyOptimizer(FloorplanOptimizer):
         except Exception:
             pass
 
+        # ---------------- rigid-cluster construction (v2 <- v3) -------------
+        # 把每个 cluster(成员>=2) 的成员先排成零间隙 shelf 刚体，整体放入
+        # band/skyline 流程；与现有 cluster-first / repair 平行作为一个构造
+        # 候选，仅当 A1 proxy cost（== 官方 cost 口径的可得估计）不升才采纳，
+        # 采纳后 rigid 标记让 SA 不再拆散刚体。
+        rigid = np.zeros(n, dtype=bool)
+        rigid_active = False
+        if FLOORSET_V2_RIGID_CLUSTER == "1" and len(clusters):
+            try:
+                rx, ry, rmask = self._rigid_cluster_pack(
+                    x, y, w, h, pre, bcode, clustv, area, pred_x, pred_y)
+                if rx is not None:
+                    cand_r = [(float(rx[i]), float(ry[i]), float(w[i]),
+                               float(h[i])) for i in range(n)]
+                    if self._feasible(cand_r, area, con, tp, fixed, pre):
+                        sr = score(rx, ry, w, h)
+                        if sr <= cur:
+                            x, y = rx.copy(), ry.copy()
+                            cur = sr
+                            if sr < best_score:
+                                best_score = sr
+                                best_state = (x.copy(), y.copy(),
+                                              w.copy(), h.copy())
+                            rigid = rmask
+                            rigid_active = True
+            except Exception:
+                rigid_active = False
+
         # ---------------- SA ----------------
         t_end = time.time() + min(18.0, 3.0 + 0.08 * n)
         rng = np.random.default_rng(0)
@@ -378,6 +427,8 @@ class MyOptimizer(FloorplanOptimizer):
             revert = None
 
             if kind < 45:  # directional shift
+                if rigid[i]:  # 刚体成员不被单块 move 拆散
+                    continue
                 tx, ty, wtot = 0.0, 0.0, 0.0
                 if nbrs[i] and kind < 33:
                     for (j, ww) in nbrs[i]:
@@ -414,6 +465,8 @@ class MyOptimizer(FloorplanOptimizer):
                 revert = ("xy", i, ox, oy)
 
             elif kind < 52:  # rotate
+                if rigid[i]:  # 刚体成员形状在成体时锁定
+                    continue
                 if w[i] < 1e-9:
                     continue
                 nw, nh = h[i], w[i]
@@ -424,6 +477,8 @@ class MyOptimizer(FloorplanOptimizer):
                 revert = ("wh", i, ow, oh)
 
             elif kind < 66:  # aspect nudge (area preserved)
+                if rigid[i]:  # 刚体成员形状在成体时锁定
+                    continue
                 f = math.exp(float(rng.normal(0, 0.12)))
                 nw, nh = w[i] * f, h[i] / f
                 if overlaps(i, x[i], y[i], nw, nh):
@@ -434,7 +489,7 @@ class MyOptimizer(FloorplanOptimizer):
 
             elif kind < 78:  # swap positions of two soft blocks
                 j = int(soft_ids[rng.integers(len(soft_ids))])
-                if j == i:
+                if j == i or rigid[i] or rigid[j]:
                     continue
                 xi, yi = x[i], y[i]
                 # move i to j's spot and j to i's spot, ignoring each other
@@ -465,6 +520,10 @@ class MyOptimizer(FloorplanOptimizer):
                         tgt = gi
                         break
                 if tgt is None or len(tgt) < 2:
+                    continue
+                if rigid_active and any(pre[m] for m in tgt):
+                    # 含 preplaced 成员的 cluster 整体平移会移动 pre（违反硬
+                    # 约束），故刚体模式下跳过；由构造层贴合 + 末尾 repair 兜底
                     continue
                 comps = self._comp_groups(np.stack([x, y, w, h], 1)[tgt])
                 comp = comps[int(rng.integers(len(comps)))]
@@ -766,6 +825,188 @@ class MyOptimizer(FloorplanOptimizer):
         if best is None:
             return None
         return best[1], best[2]
+
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _shelf_unit(mem, w, h, pred_x, pred_y):
+        """Shelf-pack cluster members edge-to-edge from (0,0) with zero gap.
+
+        每行从 x=0 开始、行间上下相接 —— 并集按构造即单一连通分量
+        （grouping violation 0）。列宽按候选比例扫描，最小化刚体 bbox
+        面积，并以模型预测的 cluster 长宽比作 tie-break。
+        返回 (offs, W, H)，offs[i] = (dx, dy)。
+        """
+        total = float(sum(w[i] * h[i] for i in mem))
+        ex = float(pred_x[mem].max() - pred_x[mem].min())
+        ey = float(pred_y[mem].max() - pred_y[mem].min())
+        ar = 1.0
+        if ex > 1e-9:
+            ar = max(0.15, min(6.0, ey / ex))
+        best = None
+        wmax = max(w[i] for i in mem)
+        for c in (0.7, 0.85, 1.0, 1.15, 1.4, 1.7):
+            Wt = max(math.sqrt(max(total, 1e-9)) * c, wmax)
+            order = sorted(mem, key=lambda i: -h[i])
+            xc = yc = rh = best_w = 0.0
+            offs = {}
+            for i in order:
+                if xc > 1e-9 and xc + w[i] > Wt + 1e-9:
+                    best_w = max(best_w, xc)
+                    yc += rh
+                    xc = 0.0
+                    rh = 0.0
+                offs[i] = (xc, yc)
+                xc += w[i]
+                rh = max(rh, h[i])
+            best_w = max(best_w, xc)
+            yc += rh
+            W, H = best_w, yc
+            s = W * H + 0.05 * abs((H / max(W, 1e-9)) - ar) * W * H
+            if best is None or s < best[0]:
+                best = (s, offs, W, H)
+        _, offs, W, H = best
+        return offs, W, H
+
+    def _rigid_cluster_pack(self, x0, y0, w, h, pre, bcode, clustv, area,
+                            pred_x, pred_y):
+        """Construct a layout whose clusters are zero-gap shelf rigid units.
+
+        - cluster(成员>=2) 的所有非 preplaced 成员（含 boundary 成员）排成
+          shelf 刚体，作为 macro unit 参与 width-constrained skyline 放置，
+          目标位置为模型预测的 cluster 质心；
+        - 含 preplaced 成员的 cluster：pre 成员留在原位，刚体其余部分用
+          现有 _attach_comp 以其为锚贴合（保持 boundary 边缘与 bbox）；
+        - 其余是非 cluster 的单块，boundary 块由 _bands_c 贴边。
+        返回 (x, y, rigid_mask) 或 (None, None, None)。w/h 不变。
+        """
+        n = len(w)
+        bc = np.array([int(bcode[i]) for i in range(n)])
+        placed = {i: (float(x0[i]), float(y0[i])) for i in range(n) if pre[i]}
+        assigned = set(placed.keys())
+        units = []
+        cl_mem = {}
+        cl_unit = {}
+        for g in np.unique(clustv[clustv > 0]):
+            gm = np.where(clustv == g)[0]
+            cl_mem[int(g)] = [int(i) for i in gm]
+            mem = [int(i) for i in gm if not pre[i] and bcode[i] == 0]
+            if len(mem) >= 2:
+                offs, Wm, Hm = self._shelf_unit(mem, w, h, pred_x, pred_y)
+                u = dict(mem=mem, offs=offs, W=Wm, H=Hm,
+                         tx=float(pred_x[mem].mean()),
+                         ty=float(pred_y[mem].mean()), g=int(g))
+                units.append(u)
+                assigned.update(mem)
+            elif len(mem) == 1:
+                i = mem[0]
+                u = dict(mem=[i], offs=None, W=w[i], H=h[i],
+                         tx=float(pred_x[i]), ty=float(pred_y[i]), g=int(g))
+                units.append(u)
+                assigned.add(i)
+            cl_unit[int(g)] = mem if len(mem) >= 2 else []
+        for i in range(n):
+            if pre[i] or clustv[i] > 0 or bcode[i] != 0 or i in assigned:
+                continue
+            units.append(dict(mem=[i], offs=None, W=w[i], H=h[i],
+                              tx=float(pred_x[i]), ty=float(pred_y[i]), g=-1))
+        if not units:
+            return None, None, None
+        U = len(units)
+        uw = np.array([u["W"] for u in units])
+        uh = np.array([u["H"] for u in units])
+        ux = np.array([u["tx"] for u in units])
+        uy = np.array([u["ty"] for u in units])
+        order = sorted(range(U), key=lambda k: (uy[k], ux[k]))
+        pre_rects = [(x0[i], y0[i], w[i], h[i]) for i in range(n) if pre[i]]
+        est = math.sqrt(max(float(area.sum()), 1e-6))
+        maxu = float(max(uw.max(), uh.max(), 1e-6))
+        best = None
+        for c in (0.8, 0.95, 1.1, 1.3, 1.6, 2.0):
+            W = max(est * c, maxu)
+            res = self._bl_place_guided(order, uw, uh, pre_rects, ux, uy, W, 0.3)
+            xs = {}
+            ys = {}
+            for k, u in enumerate(units):
+                ox, oy = float(res[k][0]), float(res[k][1])
+                if u["offs"] is None:
+                    i = u["mem"][0]
+                    xs[i] = ox
+                    ys[i] = oy
+                else:
+                    for i in u["mem"]:
+                        dx, dy = u["offs"][i]
+                        xs[i] = ox + dx
+                        ys[i] = oy + dy
+            core = set(xs.keys()) | set(placed.keys())
+            prei = [i for i in range(n) if pre[i]]
+            cx0 = min(list(xs.values()) + [x0[i] for i in prei])
+            cy0 = min(list(ys.values()) + [y0[i] for i in prei])
+            cx1 = max([xs[i] + w[i] for i in xs] + [x0[i] + w[i] for i in prei])
+            cy1 = max([ys[i] + h[i] for i in ys] + [y0[i] + h[i] for i in prei])
+            band = self._bands_c(n, w, h, bcode, core, cx0, cy0, cx1, cy1, clustv)
+            for i, r in band.items():
+                xs[i] = r[0]
+                ys[i] = r[1]
+            for i, (px, py) in placed.items():
+                xs[i] = px
+                ys[i] = py
+            if len(xs) < n:
+                continue
+            xa = np.array([xs[i] for i in range(n)])
+            ya = np.array([ys[i] for i in range(n)])
+            # 仅接受无重叠候选（_bands_c 不保证不重叠；有重叠的候选会被
+            # 上层 _feasible 直接否掉，这里提前过滤以留下可用候选）
+            if _has_overlap(xa, ya, w, h):
+                continue
+            rigid = np.zeros(n, dtype=bool)
+            bbox = (float(xa.min()), float(ya.min()),
+                    float((xa + w).max()), float((ya + h).max()))
+            for g, gm in cl_mem.items():
+                # 把该 cluster 的各连通分量相互贴合：pre 成员优先作锚，
+                # 其次 boundary 成员（须留在 bbox 边上），刚体 unit 作被移动
+                # 分量。成功后整组标记 rigid，SA 不再拆散。
+                for _ in range(len(gm)):
+                    comps = self._comp_groups(
+                        np.stack([xa, ya, w, h], 1)[gm])
+                    if len(comps) <= 1:
+                        break
+
+                    def _seed_key(c):
+                        idxs = [gm[k] for k in comps[c]]
+                        return (sum(1 for i in idxs if pre[i]) > 0,
+                                sum(1 for i in idxs if bcode[i] != 0) > 0,
+                                len(idxs))
+
+                    seed_k = max(range(len(comps)), key=_seed_key)
+                    union = [gm[k] for k in comps[seed_k]]
+                    progressed = False
+                    for k in sorted(range(len(comps)),
+                                    key=lambda c: -len(comps[c])):
+                        if k == seed_k:
+                            continue
+                        cg = [gm[j] for j in comps[k]]
+                        if any(pre[i] for i in cg):
+                            continue
+                        if self._attach_comp(cg, union, xa, ya, w, h, bbox, bc):
+                            union += cg
+                            progressed = True
+                    if not progressed:
+                        break
+                if _components(np.stack([xa, ya, w, h], 1)[gm]) == 1:
+                    rigid[gm] = True
+                else:
+                    # 整组未连通：至少把已经零间隙成体的 shelf unit 标记为
+                    # 刚体，SA 就不会再拆散它（组内已连通部分得以保持）。
+                    um = cl_unit.get(g, [])
+                    if len(um) >= 2 and \
+                            _components(np.stack([xa, ya, w, h], 1)[um]) == 1:
+                        rigid[um] = True
+            bb = float((xa + w).max() - xa.min()) * float((ya + h).max() - ya.min())
+            if best is None or bb < best[0]:
+                best = (bb, xa.copy(), ya.copy(), rigid.copy())
+        if best is None:
+            return None, None, None
+        return best[1], best[2], best[3]
 
     # ------------------------------------------------------------------
     @staticmethod
