@@ -51,6 +51,7 @@ from iccad2026_evaluate import (  # noqa: E402
     check_overlap,
     check_area_tolerance,
     check_dimension_hard_constraints,
+    evaluate_solution,
 )
 
 EPS = 1e-6
@@ -64,6 +65,11 @@ EPS = 1e-6
 #   "base" —— 旧目标：v1 base 自指参考（历史行为，仅作对照）
 # =========================================================================
 _PROXY_MODE = os.environ.get("FLOORSET_PROXY", "gt")
+
+# =========================================================================
+# grouping 构造层修复开关（默认开启；设 "0" 可整体回退到修复前行为）
+# =========================================================================
+FLOORSET_GROUPING_REPAIR = os.environ.get("FLOORSET_GROUPING_REPAIR", "1")
 
 
 # =============================================================================
@@ -341,6 +347,21 @@ class MyOptimizer(FloorplanOptimizer):
             best_score = cur
             best_state = (x.copy(), y.copy(), w.copy(), h.copy())
 
+        # ---------------- grouping repair (constructive) ----------------
+        # 在选定的最优起始布局之后、SA 之前，把每个 cluster 重排成边贴边
+        # 连续的一片（保持各自 w,h），并用官方口径的验收门决定是否采纳。
+        try:
+            n_fixed_grp = self._repair_grouping(
+                x, y, w, h, clusters, pre, constraints, area_targets,
+                b2b, p2b, pins_t, tp_t)
+            if n_fixed_grp:
+                cur = score(x, y, w, h)
+                if cur < best_score:
+                    best_score = cur
+                    best_state = (x.copy(), y.copy(), w.copy(), h.copy())
+        except Exception:
+            pass
+
         # ---------------- SA ----------------
         t_end = time.time() + min(18.0, 3.0 + 0.08 * n)
         rng = np.random.default_rng(0)
@@ -356,9 +377,9 @@ class MyOptimizer(FloorplanOptimizer):
             kind = rng.integers(0, 100)
             revert = None
 
-            if kind < 55:  # directional shift
+            if kind < 45:  # directional shift
                 tx, ty, wtot = 0.0, 0.0, 0.0
-                if nbrs[i] and kind < 40:
+                if nbrs[i] and kind < 33:
                     for (j, ww) in nbrs[i]:
                         tx += ww * (x[j] + w[j] / 2)
                         ty += ww * (y[j] + h[j] / 2)
@@ -392,7 +413,7 @@ class MyOptimizer(FloorplanOptimizer):
                 x[i], y[i] = nx, ny
                 revert = ("xy", i, ox, oy)
 
-            elif kind < 62:  # rotate
+            elif kind < 52:  # rotate
                 if w[i] < 1e-9:
                     continue
                 nw, nh = h[i], w[i]
@@ -402,7 +423,7 @@ class MyOptimizer(FloorplanOptimizer):
                 w[i], h[i] = nw, nh
                 revert = ("wh", i, ow, oh)
 
-            elif kind < 76:  # aspect nudge (area preserved)
+            elif kind < 66:  # aspect nudge (area preserved)
                 f = math.exp(float(rng.normal(0, 0.12)))
                 nw, nh = w[i] * f, h[i] / f
                 if overlaps(i, x[i], y[i], nw, nh):
@@ -411,7 +432,7 @@ class MyOptimizer(FloorplanOptimizer):
                 w[i], h[i] = nw, nh
                 revert = ("wh", i, ow, oh)
 
-            elif kind < 88:  # swap positions of two soft blocks
+            elif kind < 78:  # swap positions of two soft blocks
                 j = int(soft_ids[rng.integers(len(soft_ids))])
                 if j == i:
                     continue
@@ -437,7 +458,7 @@ class MyOptimizer(FloorplanOptimizer):
                     continue
                 revert = ("swap", i, j, xi, yi, xi2, yi2)
 
-            else:  # cluster component translate
+            else:  # cluster (component) rigid translate
                 tgt = None
                 for gi in clusters:
                     if i in gi:
@@ -446,23 +467,37 @@ class MyOptimizer(FloorplanOptimizer):
                 if tgt is None or len(tgt) < 2:
                     continue
                 comps = self._comp_groups(np.stack([x, y, w, h], 1)[tgt])
-                if len(comps) <= 1:
-                    continue
                 comp = comps[int(rng.integers(len(comps)))]
                 moved = [int(tgt[c]) for c in comp]
-                tx = (x[tgt] + w[tgt] / 2).mean()
-                ty = (y[tgt] + h[tgt] / 2).mean()
-                cxx = (x[moved] + w[moved] / 2).mean()
-                cyy = (y[moved] + h[moved] / 2).mean()
-                dx, dy = tx - cxx, ty - cyy
-                dist = math.hypot(dx, dy)
-                if dist < 1e-9:
-                    continue
-                step = min(float(rng.uniform(0.15, 0.9)) * scale, dist)
-                ddx, ddy = dx / dist * step, dy / dist * step
+                if len(comps) > 1:
+                    # move one disconnected component toward the rest of the
+                    # cluster (directly attacks grouping connectivity)
+                    tx = (x[tgt] + w[tgt] / 2).mean()
+                    ty = (y[tgt] + h[tgt] / 2).mean()
+                    cxx = (x[moved] + w[moved] / 2).mean()
+                    cyy = (y[moved] + h[moved] / 2).mean()
+                    dx, dy = tx - cxx, ty - cyy
+                    dist = math.hypot(dx, dy)
+                    if dist < 1e-9:
+                        continue
+                    step = min(float(rng.uniform(0.15, 0.9)) * scale, dist)
+                    ddx, ddy = dx / dist * step, dy / dist * step
+                else:
+                    # already edge-connected: rigidly jiggle the whole cluster
+                    # (keeps internal edge contact intact by construction)
+                    ang = float(rng.uniform(0.0, 2.0 * math.pi))
+                    step = float(rng.uniform(0.05, 0.35)) * scale
+                    ddx, ddy = math.cos(ang) * step, math.sin(ang) * step
+                moved_set = set(moved)
                 ok = True
                 for j in moved:
-                    if overlaps(j, x[j] + ddx, y[j] + ddy, w[j], h[j]):
+                    nx, ny = x[j] + ddx, y[j] + ddy
+                    ox = np.minimum(nx + w[j], x + w) - np.maximum(nx, x)
+                    oy = np.minimum(ny + h[j], y + h) - np.maximum(ny, y)
+                    ov = (ox > 1e-6) & (oy > 1e-6)
+                    for mm in moved_set:
+                        ov[mm] = False
+                    if ov.any():
                         ok = False
                         break
                 if not ok:
@@ -484,6 +519,20 @@ class MyOptimizer(FloorplanOptimizer):
                     self._revert(revert, x, y, w, h)
 
         bx, by, bw_, bh = best_state
+        # ---- final constructive grouping repair on the chosen layout ----
+        # SA 的随机 move 可能把起始布局里的组内贴合重新拆散；这里对最终
+        # best_state 再做一次受约束的组内修复，仅当内部 proxy 不劣化时采纳
+        # （_repair_grouping 内部还要求 grouping 严格下降且 boundary/mib 不升）。
+        if FLOORSET_GROUPING_REPAIR == "1" and len(clusters):
+            try:
+                rx, ry, rw, rh = bx.copy(), by.copy(), bw_.copy(), bh.copy()
+                if self._repair_grouping(rx, ry, rw, rh, clusters, pre,
+                                         constraints, area_targets,
+                                         b2b, p2b, pins_t, tp_t):
+                    if score(rx, ry, rw, rh) <= score(bx, by, bw_, bh):
+                        bx, by, bw_, bh = rx, ry, rw, rh
+            except Exception:
+                pass
         # ---- final official self-check; fall back to v1 if anything fails ----
         cand = [(float(bx[i]), float(by[i]), float(bw_[i]), float(bh[i])) for i in range(n)]
         if not self._feasible(cand, area, con, tp, fixed, pre):
@@ -846,6 +895,183 @@ class MyOptimizer(FloorplanOptimizer):
                 if not progressed:
                     break
         return x, y, w, h
+
+    # ------------------------------------------------------------------
+    # grouping repair (constructive)
+    # ------------------------------------------------------------------
+    def _attach_comp(self, cg, union, x, y, w, h, bbox, bc):
+        """Rigidly move component `cg` (global block indices, relative layout
+        preserved) so it shares a positive-length edge with the already
+        connected `union`, without overlapping any other block.  Candidate
+        placements are kept inside the current floorplan bbox `bbox` and must
+        keep every boundary-flagged member of `cg` on its required edge, so
+        the attachment cannot raise boundary violations.  Tries flush
+        placements along each side of the union first, then a coarse grid.
+        Mutates x, y and returns True on success."""
+        gx0, gy0, gx1, gy1 = bbox
+        eps = 0.05
+        bx0 = min(x[i] for i in cg)
+        by0 = min(y[i] for i in cg)
+        rel = [(float(x[i] - bx0), float(y[i] - by0)) for i in cg]
+        cw = max(x[i] + w[i] for i in cg) - bx0
+        ch = max(y[i] + h[i] for i in cg) - by0
+
+        def _bc_ok(npos):
+            for k, i in enumerate(cg):
+                b = int(bc[i])
+                if b == 0:
+                    continue
+                nx, ny = npos[k]
+                if (b & 1) and nx > gx0 + eps:
+                    return False
+                if (b & 2) and nx + w[i] < gx1 - eps:
+                    return False
+                if (b & 4) and ny + h[i] < gy1 - eps:
+                    return False
+                if (b & 8) and ny > gy0 + eps:
+                    return False
+            return True
+
+        ux0 = min(x[i] for i in union)
+        uy0 = min(y[i] for i in union)
+        ux1 = max(x[i] + w[i] for i in union)
+        uy1 = max(y[i] + h[i] for i in union)
+        step = max(0.4, 0.2 * min(cw, ch))
+        cands = []
+        for py in np.arange(uy0 - ch, uy1 + 0.5 * step, step):
+            cands.append((float(ux1), float(py)))
+            cands.append((float(ux0 - cw), float(py)))
+        for px in np.arange(ux0 - cw, ux1 + 0.5 * step, step):
+            cands.append((float(px), float(uy1)))
+            cands.append((float(px), float(uy0 - ch)))
+        for px in np.arange(ux0 - cw, ux1 + step, 2.0 * step):
+            for py in np.arange(uy0 - ch, uy1 + step, 2.0 * step):
+                cands.append((float(px), float(py)))
+        seen = set()
+        uniq = []
+        for px, py in cands:
+            if px < gx0 - eps or py < gy0 - eps \
+                    or px + cw > gx1 + eps or py + ch > gy1 + eps:
+                continue  # would grow the floorplan bbox
+            key = (round(px, 4), round(py, 4))
+            if key in seen:
+                continue
+            seen.add(key)
+            uniq.append((math.hypot(px - bx0, py - by0), px, py))
+        uniq.sort()
+        cgset = set(cg)
+        for _d, px, py in uniq:
+            npos = [(px + rel[k][0], py + rel[k][1]) for k in range(len(cg))]
+            if not _bc_ok(npos):
+                continue
+            ok = True
+            for k, i in enumerate(cg):
+                nx, ny = npos[k]
+                ox = np.minimum(nx + w[i], x + w) - np.maximum(nx, x)
+                oy = np.minimum(ny + h[i], y + h) - np.maximum(ny, y)
+                ov = (ox > 1e-6) & (oy > 1e-6)
+                for j in cgset:
+                    ov[j] = False
+                if ov.any():
+                    ok = False
+                    break
+            if not ok:
+                continue
+            for k, i in enumerate(cg):
+                x[i], y[i] = npos[k]
+            if _components(np.stack([x, y, w, h], 1)[list(union) + list(cg)]) == 1:
+                return True
+            for k, i in enumerate(cg):  # restore original position
+                x[i], y[i] = bx0 + rel[k][0], by0 + rel[k][1]
+        return False
+
+    def _connect_cluster(self, mem, x, y, w, h, fixed, bc, bbox):
+        """Make one disconnected cluster edge-connected by keeping a seed
+        component in place and rigidly attaching the other components to it.
+        Members flagged `fixed` (hard-fixed or preplaced) are never moved.
+        Returns True if at least one component was attached."""
+        rect = np.stack([x, y, w, h], 1)[mem]
+        comps = MyOptimizer._comp_groups(rect)
+        if len(comps) <= 1:
+            return False
+        seed_k = None
+        for k, c in enumerate(comps):
+            if any(fixed[mem[j]] for j in c):
+                if seed_k is None or len(c) > len(comps[seed_k]):
+                    seed_k = k
+        if seed_k is None:
+            seed_k = max(range(len(comps)), key=lambda k: len(comps[k]))
+        union = [mem[j] for j in comps[seed_k]]
+        moved = False
+        others = [c for k, c in enumerate(comps) if k != seed_k]
+        for c in sorted(others, key=len, reverse=True):
+            cg = [mem[j] for j in c]
+            if any(fixed[i] for i in cg):
+                continue  # cannot move a component containing a fixed block
+            if self._attach_comp(cg, union, x, y, w, h, bbox, bc):
+                union += cg
+                moved = True
+                continue
+            # 反向：若被移组件带 boundary 标记（钉在边界上，无法内移），
+            # 则改为把当前已连通片整体贴到它上面（union 无 fixed 成员时可行）。
+            if not any(fixed[i] for i in union) \
+                    and self._attach_comp(list(union), cg, x, y, w, h, bbox, bc):
+                union += cg
+                moved = True
+        return moved
+
+    def _repair_grouping(self, x, y, w, h, clusters, pre, con_t, area_t,
+                         b2b_t, p2b_t, pins_t, tp_t):
+        """Constructive grouping fix: rebuild each disconnected cluster by
+        rigidly attaching its components to a seed component (unchanged w,h),
+        never moving hard-fixed / preplaced blocks.  Accept a cluster only if
+        the official grouping violations strictly drop while boundary+mib do
+        not rise.
+
+        x, y are modified in place; w, h untouched.  Returns #accepted."""
+        if FLOORSET_GROUPING_REPAIR != "1":
+            return 0
+        n = len(x)
+        targets = [m for m in clusters if len(m) >= 2]
+        if not targets:
+            return 0
+        fixed = np.array([bool(con_t[i, 0] != 0 or con_t[i, 1] != 0)
+                          for i in range(n)])
+        bc = np.array([int(con_t[i, 4]) for i in range(n)])
+        bbox = (float(x.min()), float(y.min()),
+                float((x + w).max()), float((y + h).max()))
+
+        def _viol():
+            pos = [(float(x[i]), float(y[i]), float(w[i]), float(h[i]))
+                   for i in range(n)]
+            m = evaluate_solution(
+                {"positions": pos, "runtime": 1.0},
+                {"hpwl_baseline": 1.0, "area_baseline": 1.0},
+                con_t, b2b_t, p2b_t, pins_t, area_t,
+                [tuple(r) for r in tp_t.tolist()])
+            return m.grouping_violations, m.boundary_violations, m.mib_violations
+
+        rect = np.stack([x, y, w, h], 1)
+        if sum(_components(rect[m]) - 1 for m in targets) <= 0:
+            return 0
+
+        g_b, b_b, m_b = _viol()
+        accepted = 0
+        for tgt in targets:
+            mem = [int(i) for i in tgt]
+            if _components(np.stack([x, y, w, h], 1)[mem]) <= 1:
+                continue
+            old = {i: (float(x[i]), float(y[i])) for i in mem}
+            if not self._connect_cluster(mem, x, y, w, h, fixed, bc, bbox):
+                continue
+            g_a, b_a, m_a = _viol()
+            if g_a < g_b and (b_a + m_a) <= (b_b + m_b):
+                g_b, b_b, m_b = g_a, b_a, m_a
+                accepted += 1
+            else:
+                for i in mem:
+                    x[i], y[i] = old[i]
+        return accepted
 
     @staticmethod
     def _feasible(cand, area, con, tp, fixed, pre):
