@@ -15,8 +15,14 @@ Builds on v1 (my_optimizer.py) WITHOUT retraining the model:
          cluster toward the rest (directly attacks grouping components)
      Fixed blocks keep exact (w,h); preplaced blocks are immutable.
 
-Internal objective mirrors the official cost:
-  score = (1 + 0.5*(hpwl/hpwl0 + bbox_area/area0 - 2)) * exp(2*V_rel)
+Internal objective mirrors the official cost (A1):
+  score = (1 + 0.5*(max(0,hpwl_gap) + max(0,area_gap))) * exp(2*V_rel)
+  hpwl_gap is relative to the ML-predicted GT-imitating layout's HPWL
+  (the closest available estimate of the official GT hpwl_baseline, since
+  the harness does not pass GT metrics into solve());
+  area_gap is relative to sum(area_targets) == GT bbox area (partitions).
+  FLOORSET_PROXY=base restores the historical self-referential objective
+  (v1 base as reference, no clamping) for A/B auditing.
   V_rel = (grouping + boundary + mib) / n_soft, with grouping computed as
   Shapely unary_union connected-components - 1 per cluster (mirrored exactly:
   rectangles merge iff they overlap in area or share an edge of positive
@@ -26,6 +32,7 @@ Final result is self-checked with the official check_* functions and falls
 back to the v1 layout if the polish ever regresses feasibility.
 """
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -47,6 +54,16 @@ from iccad2026_evaluate import (  # noqa: E402
 )
 
 EPS = 1e-6
+
+# =========================================================================
+# A1：SA 内部目标模式（环境变量开关，用于 A/B 审计）
+#   "gt"   —— 新目标：镜像官方 cost。gap 相对 GT 参考且 clamp>=0
+#            （area 参考 = 总面积，partition 性质下即 GT bbox area；
+#             hpwl 参考 = ML 预测布局的 HPWL，即 solve 时可得的
+#             最接近 GT 的估计）
+#   "base" —— 旧目标：v1 base 自指参考（历史行为，仅作对照）
+# =========================================================================
+_PROXY_MODE = os.environ.get("FLOORSET_PROXY", "gt")
 
 
 # =============================================================================
@@ -113,6 +130,9 @@ def _boundary_viol(x, y, w, h, bcode, bidx):
 
 
 def _mib_viol(w, h, mib_groups):
+    # 计分器 iccad2026_evaluate.py evaluate_solution 用有序对
+    # (round(w,4), round(h,4)) 判 distinct shapes——旋转 90° 算不同形状，
+    # 必须严格镜像（utils.check_mib_const 的 shape-based 判法只用于 checker）。
     v = 0
     for idxs in mib_groups:
         shapes = {(round(float(w[i]), 4), round(float(h[i]), 4)) for i in idxs}
@@ -215,13 +235,28 @@ class MyOptimizer(FloorplanOptimizer):
         rect = np.stack([x, y, w, h], 1)
         cx, cy = x + w / 2, y + h / 2
         hpwl0 = _hpwl(cx, cy, bi, bj, bw, pi, pli, pw, ppx, ppy)
-        # GT floorplans are partitions, so GT bbox area == sum of block areas;
-        # using total area as the area reference mirrors the official area_gap.
-        # Empirical: using the v1 base bbox as the area reference gives a better
-        # search landscape (validated on held-out training samples) than the
-        # theoretically-cleaner total-area reference.
+        # base 自指参考（旧 "base" 模式用；经验上搜索地形更平缓，
+        # 但与官方 cost 的 GT 参考方向可能相反）
         area0 = max(_bbox_area(x, y, w, h), 1e-6)
         hpwl0 = max(hpwl0, 1e-6)
+        # A1："gt" 模式的 GT 参考。area 用总面积 —— partition 性质下
+        # GT bbox area == sum(area_targets)，可从输入精确重构；
+        # hpwl 用 ML 预测的 GT 模仿布局的 HPWL（harness 不把 GT metrics
+        # 传入 solve()，这是最接近官方 hpwl_baseline 的可得估计）。
+        gt_area = max(float(area.sum()), 1e-6)
+
+        # model-predicted physical targets (imitate GT layout)：提前计算，
+        # 既供 directed moves / 第三起始布局使用，也供 hpwl_ref 使用
+        try:
+            cen, _ = v1.predict(area, con, b2b_np, p2b_np, pins)
+            bx0, by0 = x.min(), y.min()
+            bx1, by1 = (x + w).max(), (y + h).max()
+            pred_x = bx0 + cen[:, 0] * (bx1 - bx0)
+            pred_y = by0 + cen[:, 1] * (by1 - by0)
+        except Exception:
+            pred_x = x + w / 2
+            pred_y = y + h / 2
+        hpwl_ref = max(_hpwl(pred_x, pred_y, bi, bj, bw, pi, pli, pw, ppx, ppy), 1e-6)
 
         def score(xx, yy, ww, hh):
             cxx, cyy = xx + ww / 2, yy + hh / 2
@@ -231,7 +266,14 @@ class MyOptimizer(FloorplanOptimizer):
             v += _boundary_viol(xx, yy, ww, hh, bcode, bidx)
             v += _mib_viol(ww, hh, mib_groups)
             vrel = v / max(n_soft, 1)
-            q = 1.0 + 0.5 * (hp / hpwl0 + ar / area0 - 2.0)
+            if _PROXY_MODE == "gt":
+                # 镜像官方 cost：相对 GT 参考的 gap，且 clamp>=0
+                # （官方对 beat GT 不奖励，见 evaluate_solution）
+                hg = max(0.0, (hp - hpwl_ref) / hpwl_ref)
+                ag = max(0.0, (ar - gt_area) / gt_area)
+                q = 1.0 + 0.5 * (hg + ag)
+            else:
+                q = 1.0 + 0.5 * (hp / hpwl0 + ar / area0 - 2.0)
             return q * math.exp(2.0 * vrel)
 
         def overlaps(i, xx, yy, ww, hh):
@@ -249,17 +291,6 @@ class MyOptimizer(FloorplanOptimizer):
         best_score = cur
         best_state = (x.copy(), y.copy(), w.copy(), h.copy())
         scale = math.sqrt(max(float(area.mean()), 1.0))
-
-        # model-predicted physical targets (imitate GT layout) for directed moves
-        try:
-            cen, _ = v1.predict(area, con, b2b_np, p2b_np, pins)
-            bx0, by0 = x.min(), y.min()
-            bx1, by1 = (x + w).max(), (y + h).max()
-            pred_x = bx0 + cen[:, 0] * (bx1 - bx0)
-            pred_y = by0 + cen[:, 1] * (by1 - by0)
-        except Exception:
-            pred_x = x + w / 2
-            pred_y = y + h / 2
 
         # ---- alternative start: cluster-first macro packing ----
         # (guided lam>0 variants were tested and regressed on held-out
