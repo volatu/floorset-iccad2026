@@ -1,29 +1,26 @@
 #!/usr/bin/env python3
-"""
-ICCAD 2026 FloorSet - v2 optimizer (search-side upgrade over v1).
+"""ICCAD 2026 FloorSet - v3 optimizer: B*-tree warm-start floorplanner.
 
-Builds on v1 (my_optimizer.py) WITHOUT retraining the model:
+Design (A2):
+  1. Shape assignment first: soft area == area_target[i] exactly (1% tol),
+     (w,h) from v1.predict log-aspect.  MIB groups forced to one (w,h)
+     (their target areas are exactly equal, verified) -> mib violations 0.
+  2. B*-tree representation: node i has left child (placed to its right) and
+     right child (placed above); contour-based bottom-left packing guarantees
+     no overlap by construction.
+  3. Warm start from v1.predict centroids (reading order / shelf rows).
+  4. Cluster rigid units: each cluster's members are shelf-packed edge-to-edge
+     into one rigid node -> grouping violations 0 by construction.
+  5. preplaced blocks are immovable contour obstacles; fixed-shape blocks are
+     ordinary tree nodes (free position, exact dims).
+  6. SA over {rotate node, detach/reattach subtree, swap two nodes}, full
+     repack each move, v2's exact 'gt' proxy objective.
+  7. O(n^2) no-overlap self-test on >=6 cases; final v2-style _feasible check
+     with a safety fallback to v2 (and then v1 base).
 
-  1. v1 ML prediction + width-constrained skyline packing = feasible base.
-  2. Cluster-aware / local-search polish (SA) on soft blocks only:
-       - shift toward b2b-neighbour centroid (HPWL), cluster centroid
-         (grouping) or layout centroid (compaction)
-       - rotate / aspect-nudge (area preserved)
-       - swap two soft blocks' positions
-       - cluster pull: move a member toward its cluster
-       - component translate: rigidly move one connected component of a
-         cluster toward the rest (directly attacks grouping components)
-     Fixed blocks keep exact (w,h); preplaced blocks are immutable.
-
-Internal objective mirrors the official cost:
-  score = (1 + 0.5*(hpwl/hpwl0 + bbox_area/area0 - 2)) * exp(2*V_rel)
-  V_rel = (grouping + boundary + mib) / n_soft, with grouping computed as
-  Shapely unary_union connected-components - 1 per cluster (mirrored exactly:
-  rectangles merge iff they overlap in area or share an edge of positive
-  length; corner-touch does NOT merge).
-
-Final result is self-checked with the official check_* functions and falls
-back to the v1 layout if the polish ever regresses feasibility.
+Environment:
+  FLOORSET_V3 = "0"      disable v3 entirely (fall back to v2)
+  FLOORSET_V3_WARM = shelf|balanced   warm-start tree strategy
 """
 import math
 import os
@@ -39,7 +36,7 @@ _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE))
 sys.path.insert(0, str(_HERE.parent / "ml_baseline"))
 
-import my_optimizer as v1  # noqa: E402  (reuse model + base packer)
+import my_optimizer as v1  # noqa: E402  (reuse model + v1 base/fallback)
 from iccad2026_evaluate import (  # noqa: E402
     FloorplanOptimizer,
     check_overlap,
@@ -48,13 +45,18 @@ from iccad2026_evaluate import (  # noqa: E402
 )
 
 EPS = 1e-6
+NEG = -1e18
+INF = 1e18
+
+FLOORSET_V3 = os.environ.get("FLOORSET_V3", "1")
+FLOORSET_V3_WARM = os.environ.get("FLOORSET_V3_WARM", "auto")
+FLOORSET_V3_BOUNDARY = os.environ.get("FLOORSET_V3_BOUNDARY", "1")
 
 
 # =============================================================================
-# proxy terms (mirror official evaluate_solution semantics)
+# proxy terms (identical semantics to v2)
 # =============================================================================
 def _components(rect):
-    """Number of connected components (overlap or positive-length shared edge)."""
     m = len(rect)
     if m <= 1:
         return m
@@ -76,8 +78,7 @@ def _components(rect):
         seen[s] = True
         while stack:
             u = stack.pop()
-            nbr = np.where(conn[u] & ~seen)[0]
-            for v in nbr:
+            for v in np.where(conn[u] & ~seen)[0]:
                 seen[v] = True
                 stack.append(int(v))
     return comps
@@ -131,8 +132,331 @@ def _hpwl(cx, cy, bi, bj, bw, pi, pli, pw, ppx, ppy):
 
 
 def _bbox_area(x, y, w, h):
+    if not len(x):
+        return 0.0
     return float((x.max() + w[x.argmax()] - x.min())
-                 * (y.max() + h[y.argmax()] - y.min())) if len(x) else 0.0
+                 * (y.max() + h[y.argmax()] - y.min()))
+
+
+def _max_overlap(X, Y, W, H):
+    """Return (i, j, ox, oy) of the worst pairwise overlap, or None."""
+    n = len(X)
+    worst = None
+    for i in range(n):
+        ox = np.minimum(X[i] + W[i], X + W) - np.maximum(X[i], X)
+        oy = np.minimum(Y[i] + H[i], Y + H) - np.maximum(Y[i], Y)
+        ov = (ox > 1e-6) & (oy > 1e-6)
+        ov[i] = False
+        if ov.any():
+            j = int(np.argmax(np.where(ov, np.minimum(ox, oy), 0.0)))
+            if worst is None or min(ox[j], oy[j]) > worst[2]:
+                worst = (i, j, float(ox[j]), float(oy[j]))
+    return worst
+
+
+def _overlaps_any(i, nx, ny, X, Y, W, H):
+    ox = np.minimum(nx + W[i], X + W) - np.maximum(nx, X)
+    oy = np.minimum(ny + H[i], Y + H) - np.maximum(ny, Y)
+    ov = (ox > 1e-6) & (oy > 1e-6)
+    ov[i] = False
+    return bool(ov.any())
+
+
+def _snap_boundary(X, Y, W, H, bcode, bidx, snapable):
+    """Greedy pull of boundary-flagged singleton blocks onto their required
+    outer edge (only if the move creates no overlap).  Cluster members and
+    preplaced blocks are excluded (moving them would break grouping / the
+    hard position constraint).  This is an ADDITION to the A2 design (see
+    FLOORSET_V3_BOUNDARY)."""
+    X = X.copy()
+    Y = Y.copy()
+    cand = [i for i in bidx if snapable[i]]
+    if not cand:
+        return X, Y
+    for _ in range(8):
+        xmin = float(X.min())
+        ymin = float(Y.min())
+        xmax = float((X + W).max())
+        ymax = float((Y + H).max())
+        changed = False
+        for i in cand:
+            c = int(bcode[i])
+            targets = []
+            if c & 1:
+                targets.append((0, xmin))
+            if c & 2:
+                targets.append((0, xmax - W[i]))
+            if c & 4:
+                targets.append((1, ymax - H[i]))
+            if c & 8:
+                targets.append((1, ymin))
+            for axis, t in targets:
+                nx = t if axis == 0 else X[i]
+                ny = t if axis == 1 else Y[i]
+                if abs(nx - X[i]) < EPS and abs(ny - Y[i]) < EPS:
+                    break
+                if not _overlaps_any(i, nx, ny, X, Y, W, H):
+                    X[i] = nx
+                    Y[i] = ny
+                    changed = True
+                    break
+        if not changed:
+            break
+    return X, Y
+
+
+def _align_boundary(X, Y, W, H, units, unit_of, bcode, bidx, pre):
+    """P1: pull boundary-violating blocks onto their target outer edge, moving
+    a whole rigid unit when needed.  All translations stay inside the current
+    bbox (targets use xmin/ymin/xmax/ymax) so bbox area is unchanged.  A block
+    /unit is only moved if the landing position overlaps nothing.  Units whose
+    boundary members demand opposite sides of the same axis are skipped."""
+    X = X.copy()
+    Y = Y.copy()
+    xmin = float(X.min())
+    ymin = float(Y.min())
+    xmax = float((X + W).max())
+    ymax = float((Y + H).max())
+
+    def ov_any(i, nx, ny):
+        ox = np.minimum(nx + W[i], X + W) - np.maximum(nx, X)
+        oy = np.minimum(ny + H[i], Y + H) - np.maximum(ny, Y)
+        o = (ox > 1e-6) & (oy > 1e-6)
+        o[i] = False
+        return bool(o.any())
+
+    def sat(j, d):
+        if d == 0:
+            return abs(X[j] - xmin) < EPS
+        if d == 1:
+            return abs(X[j] + W[j] - xmax) < EPS
+        if d == 2:
+            return abs(Y[j] + H[j] - ymax) < EPS
+        return abs(Y[j] - ymin) < EPS
+
+    for i in bidx:
+        if pre[i]:
+            continue
+        c = int(bcode[i])
+        if c == 0:
+            continue
+        u = int(unit_of[i])
+        mem = units[u] if u >= 0 else [i]
+        needL = any(int(bcode[j]) & 1 for j in mem)
+        needR = any(int(bcode[j]) & 2 for j in mem)
+        needB = any(int(bcode[j]) & 8 for j in mem)
+        needT = any(int(bcode[j]) & 4 for j in mem)
+        dx = 0.0
+        dy = 0.0
+        if needL and needR:
+            dx = 0.0  # opposite sides on x-axis -> cannot fix rigidly
+        elif needL:
+            for j in mem:
+                if (int(bcode[j]) & 1) and not sat(j, 0):
+                    dx = xmin - X[j]
+                    break
+        elif needR:
+            for j in mem:
+                if (int(bcode[j]) & 2) and not sat(j, 1):
+                    dx = (xmax - W[j]) - X[j]
+                    break
+        if needB and needT:
+            dy = 0.0
+        elif needB:
+            for j in mem:
+                if (int(bcode[j]) & 8) and not sat(j, 3):
+                    dy = ymin - Y[j]
+                    break
+        elif needT:
+            for j in mem:
+                if (int(bcode[j]) & 4) and not sat(j, 2):
+                    dy = (ymax - H[j]) - Y[j]
+                    break
+        if abs(dx) < EPS and abs(dy) < EPS:
+            continue
+        ok = True
+        for j in mem:
+            if ov_any(j, X[j] + dx, Y[j] + dy):
+                ok = False
+                break
+        if not ok:
+            continue
+        for j in mem:
+            X[j] += dx
+            Y[j] += dy
+    return X, Y
+
+
+# =============================================================================
+# B*-tree
+# =============================================================================
+class _BStar:
+    """B*-tree with contour bottom-left packing.
+
+    Node payloads are rigid units (a single soft/fixed block or a whole
+    cluster).  Rotation of a node swaps the unit's member (w,h) and rotates
+    its internal offsets, keeping the union connected.
+    """
+
+    def __init__(self, members, dims0, offs0, pre_rects):
+        self.members = [list(m) for m in members]
+        self.dims0 = [np.asarray(d, dtype=float) for d in dims0]
+        self.offs0 = [np.asarray(o, dtype=float) for o in offs0]
+        self.W0 = np.array([float((o[:, 0] + d[:, 0]).max())
+                            for o, d in zip(self.offs0, self.dims0)])
+        self.H0 = np.array([float((o[:, 1] + d[:, 1]).max())
+                            for o, d in zip(self.offs0, self.dims0)])
+        self.pre_rects = list(pre_rects)
+        self.M = len(self.members)
+        self.L = np.full(self.M, -1, dtype=int)
+        self.R = np.full(self.M, -1, dtype=int)
+        self.P = np.full(self.M, -1, dtype=int)
+        self.root = 0 if self.M else -1
+        self.rot = np.zeros(self.M, dtype=bool)
+        self.nw = self.W0.copy()
+        self.nh = self.H0.copy()
+        self.xu = np.zeros(self.M)
+        self.yu = np.zeros(self.M)
+
+    # -- contour helpers -------------------------------------------------
+    @staticmethod
+    def _query(segs, a, b):
+        m = 0.0
+        for x0, x1, h in segs:
+            if x1 <= a:
+                continue
+            if x0 >= b:
+                break
+            if h > m:
+                m = h
+        return m
+
+    @staticmethod
+    def _raise(segs, a, b, H):
+        if b <= a:
+            return
+        out = []
+        for x0, x1, h in segs:
+            if x1 <= a or x0 >= b:
+                out.append((x0, x1, h))
+                continue
+            if x0 < a:
+                out.append((x0, a, h))
+            if x1 > b:
+                out.append((b, x1, h))
+        out.append((a, b, H))
+        out.sort()
+        merged = []
+        for x0, x1, h in out:
+            if merged and merged[-1][2] == h and abs(merged[-1][1] - x0) < 1e-9:
+                merged[-1] = (merged[-1][0], x1, h)
+            else:
+                merged.append((x0, x1, h))
+        segs[:] = merged
+
+    # -- packing ---------------------------------------------------------
+    def pack(self):
+        segs = [(NEG, INF, 0.0)]
+        for (px, py, pw, ph) in self.pre_rects:
+            self._raise(segs, px, px + pw, py + ph)
+        stack = [(self.root, 0.0)]
+        while stack:
+            v, xv = stack.pop()
+            if v < 0:
+                continue
+            yv = self._query(segs, xv, xv + self.nw[v])
+            self.xu[v] = xv
+            self.yu[v] = yv
+            self._raise(segs, xv, xv + self.nw[v], yv + self.nh[v])
+            if self.R[v] >= 0:
+                stack.append((self.R[v], xv))
+            if self.L[v] >= 0:
+                stack.append((self.L[v], xv + self.nw[v]))
+        return self.xu, self.yu
+
+    def member_dims(self, v):
+        d = self.dims0[v]
+        return d[:, ::-1] if self.rot[v] else d
+
+    def member_offs(self, v):
+        o = self.offs0[v]
+        if not self.rot[v]:
+            return o
+        d = self.dims0[v]
+        nx = self.H0[v] - (o[:, 1] + d[:, 1])
+        ny = o[:, 0]
+        return np.stack([nx, ny], axis=1)
+
+    def rotate(self, v):
+        self.rot[v] = not self.rot[v]
+        self.nw[v], self.nh[v] = self.nh[v], self.nw[v]
+
+    # -- structural ops --------------------------------------------------
+    def subtree_nodes(self, v):
+        out = []
+        st = [v]
+        while st:
+            u = st.pop()
+            out.append(u)
+            if self.L[u] >= 0:
+                st.append(self.L[u])
+            if self.R[u] >= 0:
+                st.append(self.R[u])
+        return out
+
+    def move_subtree(self, v, side, cand):
+        """Detach subtree at v and reattach as `side` child of u in cand."""
+        sub = set(self.subtree_nodes(v))
+        pool = [u for u in cand if u not in sub]
+        if side == 0:
+            pool = [u for u in pool if self.L[u] == -1]
+        else:
+            pool = [u for u in pool if self.R[u] == -1]
+        if not pool:
+            return False
+        u = pool[np.random.randint(len(pool))]
+        p = self.P[v]
+        if p >= 0:
+            if self.L[p] == v:
+                self.L[p] = -1
+            elif self.R[p] == v:
+                self.R[p] = -1
+        if side == 0:
+            self.L[u] = v
+        else:
+            self.R[u] = v
+        self.P[v] = u
+        return True
+
+    def swap_payload(self, v, u):
+        for attr in ("members", "dims0", "offs0"):
+            a = getattr(self, attr)
+            a[v], a[u] = a[u], a[v]
+        self.W0[v], self.W0[u] = self.W0[u], self.W0[v]
+        self.H0[v], self.H0[u] = self.H0[u], self.H0[v]
+        self.nw[v], self.nw[u] = self.nw[u], self.nw[v]
+        self.nh[v], self.nh[u] = self.nh[u], self.nh[v]
+        self.rot[v], self.rot[u] = self.rot[u], self.rot[v]
+
+    def snapshot(self):
+        return (self.L.copy(), self.R.copy(), self.P.copy(), self.root,
+                self.nw.copy(), self.nh.copy(), self.rot.copy(),
+                list(self.members), list(self.dims0), list(self.offs0),
+                self.W0.copy(), self.H0.copy())
+
+    def restore(self, s):
+        self.L[:] = s[0]
+        self.R[:] = s[1]
+        self.P[:] = s[2]
+        self.root = s[3]
+        self.nw[:] = s[4]
+        self.nh[:] = s[5]
+        self.rot[:] = s[6]
+        self.members = list(s[7])
+        self.dims0 = list(s[8])
+        self.offs0 = list(s[9])
+        self.W0[:] = s[10]
+        self.H0[:] = s[11]
 
 
 # =============================================================================
@@ -143,47 +467,45 @@ class MyOptimizer(FloorplanOptimizer):
         super().__init__(verbose)
         v1._load_model()
         self._v1 = v1.MyOptimizer(verbose=verbose)
-        self._v2 = None
+        self.dbg = {}
+        self.dbg_init = {}
+        self.used_v3 = False
 
     # ------------------------------------------------------------------
     def solve(self, block_count, area_targets, b2b_connectivity,
               p2b_connectivity, pins_pos, constraints,
               target_positions=None) -> List[Tuple[float, float, float, float]]:
-        # Default: defer to the stable v2 algorithm (arms A/B/C are opt-in via
-        # V3_ENABLE=1; all arms were evaluated on held-out data and did NOT
-        # improve the official validation score, so they stay off by default).
-        if os.environ.get("V3_ENABLE", "0") != "1":
-            import my_optimizer_v2 as _v2mod
-            if self._v2 is None:
-                self._v2 = _v2mod.MyOptimizer(verbose=self.verbose)
-            return self._v2.solve(block_count, area_targets, b2b_connectivity,
-                                  p2b_connectivity, pins_pos, constraints,
-                                  target_positions)
         n = int(block_count)
-        # ---- v1 feasible base (also exact fallback) ----
         base = self._v1.solve(n, area_targets, b2b_connectivity, p2b_connectivity,
                               pins_pos, constraints, target_positions)
         best = [tuple(p) for p in base]
+        if FLOORSET_V3 == "1":
+            try:
+                r = self._btree_solve(
+                    n, area_targets, b2b_connectivity, p2b_connectivity,
+                    pins_pos, constraints, target_positions, base)
+                if r is not None:
+                    return r
+            except Exception as e:  # pragma: no cover
+                if self.verbose:
+                    print(f"[my_optimizer_v3] btree failed: {e}")
+        # safety net: v2, then v1 base
         try:
-            polished = self._polish(
-                n, area_targets, b2b_connectivity, p2b_connectivity, pins_pos,
-                constraints, target_positions, base)
-            if polished is not None:
-                best = polished
-        except Exception as e:  # pragma: no cover
-            if self.verbose:
-                print(f"[my_optimizer_v2] polish failed, using v1: {e}")
-        return best
+            import my_optimizer_v2 as v2mod
+            return v2mod.MyOptimizer(verbose=self.verbose).solve(
+                n, area_targets, b2b_connectivity, p2b_connectivity,
+                pins_pos, constraints, target_positions)
+        except Exception:  # pragma: no cover
+            return best
 
     # ------------------------------------------------------------------
-    def _polish(self, n, area_targets, b2b, p2b, pins_t, constraints, tp_t,
-                base):
-        import os
-        use_multi = os.environ.get("V3_MULTI", "0") == "1"
-        seed_beta = float(os.environ.get("V3_SEED_W", "0.0"))
-        seed_topk = float(os.environ.get("V3_SEED_TOPK", "0.10"))
-        budget = min(18.0, 3.0 + 0.08 * n)
-
+    def _btree_solve(self, n, area_targets, b2b, p2b, pins_t, constraints,
+                     tp_t, base):
+        self.dbg = {}
+        self.dbg_init = {}
+        self.dbg_sa = {}
+        self.dbg_repair = False
+        self.used_v3 = False
         area = area_targets[:n].detach().cpu().numpy().astype(float)
         con = constraints[:n].detach().cpu().numpy().astype(float)
         b2b_np = b2b.detach().cpu().numpy().astype(float) if b2b is not None else np.zeros((0, 3))
@@ -193,15 +515,16 @@ class MyOptimizer(FloorplanOptimizer):
 
         fixed = con[:, 0] != 0
         pre = con[:, 1] != 0
-        soft = ~(fixed | pre)
         mibv = con[:, 2]
         clustv = con[:, 3]
         bcode = con[:, 4].astype(int)
+        mibg = con[:, 2]
 
-        x = np.array([p[0] for p in base], dtype=float)
-        y = np.array([p[1] for p in base], dtype=float)
-        w = np.array([p[2] for p in base], dtype=float)
-        h = np.array([p[3] for p in base], dtype=float)
+        clusters = [np.where(clustv == g)[0] for g in np.unique(clustv[clustv > 0])]
+        cl_mib = [np.where(mibv == g)[0] for g in np.unique(mibv[mibv > 0])]
+        bidx = [i for i in range(n) if bcode[i] != 0]
+        n_soft = len(bidx) + sum(max(0, len(g) - 1) for g in cl_mib) \
+            + sum(max(0, len(g) - 1) for g in clusters)
 
         # ---- edge arrays ----
         bi = b2b_np[:, 0].astype(int) if len(b2b_np) else np.zeros(0, int)
@@ -213,655 +536,456 @@ class MyOptimizer(FloorplanOptimizer):
         ppx = pins[:, 0] if len(pins) else np.zeros(0)
         ppy = pins[:, 1] if len(pins) else np.zeros(0)
 
-        nbrs = [[] for _ in range(n)]
-        for e in range(len(bi)):
-            nbrs[bi[e]].append((bj[e], bw[e]))
-            nbrs[bj[e]].append((bi[e], bw[e]))
-
-        clusters = []
-        for g in np.unique(clustv[clustv > 0]):
-            clusters.append(np.where(clustv == g)[0])
-        mib_groups = []
-        for g in np.unique(mibv[mibv > 0]):
-            mib_groups.append(np.where(mibv == g)[0])
-        bidx = [i for i in range(n) if bcode[i] != 0]
-
-        n_soft = len(bidx) + sum(max(0, len(g) - 1) for g in mib_groups) \
-            + sum(max(0, len(g) - 1) for g in clusters)
-
-        cx, cy = x + w / 2, y + h / 2
-        hpwl0 = max(_hpwl(cx, cy, bi, bj, bw, pi, pli, pw, ppx, ppy), 1e-6)
-        area0 = max(_bbox_area(x, y, w, h), 1e-6)
-
-        # ---- Arm C: interface seeds = top-K weighted b2b pairs ----
-        if len(bw) > 0 and seed_beta > 0:
-            thr = float(np.quantile(bw, 1.0 - seed_topk))
-            m = bw >= thr
-            seed_si, seed_sj, seed_sw = bi[m], bj[m], bw[m]
-        else:
-            seed_si = seed_sj = np.zeros(0, int)
-            seed_sw = np.zeros(0)
-        seed_wsum = max(float(seed_sw.sum()), 1e-9)
-
-        def seed_pen(xx, yy, ww, hh):
-            if len(seed_si) == 0:
-                return 0.0
-            xi, xj = xx[seed_si], xx[seed_sj]
-            yi, yj = yy[seed_si], yy[seed_sj]
-            wi, wj = ww[seed_si], ww[seed_sj]
-            hi, hj = hh[seed_si], hh[seed_sj]
-            xov = np.minimum(xi + wi, xj + wj) - np.maximum(xi, xj)
-            yov = np.minimum(yi + hi, yj + hj) - np.maximum(yi, yj)
-            ovl = (xov > 1e-6) & (yov > 1e-6)
-            tv = ((np.abs(xi + wi - xj) < EPS) | (np.abs(xj + wj - xi) < EPS)) & (yov > EPS)
-            th = ((np.abs(yi + hi - yj) < EPS) | (np.abs(yj + hj - yi) < EPS)) & (xov > EPS)
-            adj = ovl | tv | th
-            return float(np.sum(seed_sw * (1.0 - adj)) / seed_wsum)
-
-        def score(xx, yy, ww, hh):
-            cxx, cyy = xx + ww / 2, yy + hh / 2
-            hp = _hpwl(cxx, cyy, bi, bj, bw, pi, pli, pw, ppx, ppy)
-            ar = _bbox_area(xx, yy, ww, hh)
-            v = _group_excess(np.stack([xx, yy, ww, hh], 1), clusters)
-            v += _boundary_viol(xx, yy, ww, hh, bcode, bidx)
-            v += _mib_viol(ww, hh, mib_groups)
-            vrel = v / max(n_soft, 1)
-            q = 1.0 + 0.5 * (hp / hpwl0 + ar / area0 - 2.0)
-            s = q * math.exp(2.0 * vrel)
-            if seed_beta > 0 and len(seed_si):
-                s *= (1.0 + seed_beta * seed_pen(xx, yy, ww, hh))
-            return s
-
-        def overlaps(i, xx, yy, ww, hh):
-            ox = np.minimum(xx + ww, x + w) - np.maximum(xx, x)
-            oy = np.minimum(yy + hh, y + h) - np.maximum(yy, y)
-            ov = (ox > 1e-6) & (oy > 1e-6)
-            ov[i] = False
-            return ov.any()
-
-        soft_ids = np.where(soft)[0]
-        if len(soft_ids) == 0:
-            return None
-
-        scale = math.sqrt(max(float(area.mean()), 1.0))
-        base_score = score(x, y, w, h)
-
-        # model-predicted physical targets (imitate GT layout)
+        # ================= 1. shape assignment =================
+        w = np.zeros(n)
+        h = np.zeros(n)
+        for i in range(n):
+            if pre[i]:
+                w[i], h[i] = tp[i, 2], tp[i, 3]
+            elif fixed[i]:
+                w[i], h[i] = tp[i, 2], tp[i, 3]
         try:
-            cen, _ = v1.predict(area, con, b2b_np, p2b_np, pins)
-            bx0, by0 = x.min(), y.min()
-            bx1, by1 = (x + w).max(), (y + h).max()
-            pred_x = bx0 + cen[:, 0] * (bx1 - bx0)
-            pred_y = by0 + cen[:, 1] * (by1 - by0)
+            cen, logr = v1.predict(area, con, b2b_np, p2b_np, pins)
+            cen = np.asarray(cen, dtype=float)
+            logr = np.asarray(logr, dtype=float).copy()
         except Exception:
-            pred_x = x + w / 2
-            pred_y = y + h / 2
+            cen = np.full((n, 2), 0.5)
+            logr = np.zeros(n)
+        # MIB groups: identical (w,h)  (target areas are exactly equal)
+        mib_done = np.zeros(n, dtype=bool)
+        for g in cl_mib:
+            fp = [i for i in g if fixed[i] or pre[i]]
+            if fp:
+                # fixed/preplaced members carry the exact GT shape; match them.
+                wg = float(np.mean([w[i] for i in fp]))
+                hg = float(np.mean([h[i] for i in fp]))
+            else:
+                a_bar = float(np.mean(area[g]))
+                r = float(np.clip(math.exp(float(np.mean(logr[g]))), 0.05, 20.0))
+                wg = math.sqrt(max(a_bar, 1e-9) * r)
+                hg = math.sqrt(max(a_bar, 1e-9) / r)
+            for i in g:
+                if not (fixed[i] or pre[i]):
+                    w[i], h[i] = wg, hg
+                mib_done[i] = True
+        for i in range(n):
+            if fixed[i] or pre[i] or mib_done[i]:
+                continue
+            r = float(np.clip(math.exp(logr[i]), 0.05, 20.0))
+            a = max(area[i], 1e-9)
+            w[i] = math.sqrt(a * r)
+            h[i] = math.sqrt(a / r)
 
-        # ---- build start states ----
-        starts = [(x.copy(), y.copy(), w.copy(), h.copy(), "v1")]
-        cf = self._pack_cluster_first(x, y, w, h, pre, bcode, clustv, area, lam=0.0)
-        if cf is not None:
-            cfx, cfy = cf
-            if self._feasible([(float(cfx[i]), float(cfy[i]), float(w[i]), float(h[i]))
-                               for i in range(n)], area, con, tp, fixed, pre):
-                starts.append((cfx.copy(), cfy.copy(), w.copy(), h.copy(), "cf"))
-        try:
-            prx = (pred_x - w / 2).astype(float).copy()
-            pry = (pred_y - h / 2).astype(float).copy()
+        # ---- model-predicted physical positions (scale from v1 base bbox) ----
+        bx = np.array([p[0] for p in base], dtype=float)
+        by = np.array([p[1] for p in base], dtype=float)
+        bw_ = np.array([p[2] for p in base], dtype=float)
+        bh = np.array([p[3] for p in base], dtype=float)
+        bx0, by0 = bx.min(), by.min()
+        bx1, by1 = (bx + bw_).max(), (by + bh).max()
+        pred_x = bx0 + cen[:, 0] * (bx1 - bx0)
+        pred_y = by0 + cen[:, 1] * (by1 - by0)
+        est = math.sqrt(max(float(area[area > 0].sum()), 1e-6))
+
+        gt_area = max(float(area[area > 0].sum()), 1e-6)
+        hpwl_ref = max(_hpwl(pred_x, pred_y, bi, bj, bw, pi, pli, pw, ppx, ppy), 1e-6)
+
+        # ================= 2. build rigid units =================
+        cl_of = -np.ones(n, dtype=int)
+        for k, cl in enumerate(clusters):
+            for i in cl:
+                cl_of[i] = k
+        frozen = np.zeros(n, dtype=bool)
+        frozen_abs = {}
+        node_members = []
+        for cl in clusters:
+            cl = [int(i) for i in cl]
+            # preplaced members are immovable obstacles; the remaining members
+            # (soft/fixed) are packed as one rigid tree unit.
+            nonpre = [i for i in cl if not pre[i]]
+            if nonpre:
+                node_members.append(nonpre)
+        for i in range(n):
+            if cl_of[i] >= 0 or pre[i] or frozen[i]:
+                continue
+            node_members.append([i])
+        M = len(node_members)
+
+        members = []
+        dims0 = []
+        offs0 = []
+        node_pred = np.zeros((M, 2))
+        for v, mem in enumerate(node_members):
+            members.append(mem)
+            node_pred[v] = (pred_x[mem].mean(), pred_y[mem].mean())
+            if len(mem) == 1:
+                i = mem[0]
+                dims0.append(np.array([[w[i], h[i]]]))
+                offs0.append(np.array([[0.0, 0.0]]))
+            else:
+                md, mo, _, _ = self._shelf_unit(mem, w, h, pred_x, pred_y)
+                dims0.append(md)
+                offs0.append(mo)
+
+        if M == 0:
+            return None
+        pre_rects = [(float(tp[i, 0]), float(tp[i, 1]), float(tp[i, 2]), float(tp[i, 3]))
+                     for i in range(n) if pre[i]]
+        for i in range(n):
+            if frozen[i] and not pre[i]:
+                pre_rects.append((frozen_abs[i][0], frozen_abs[i][1],
+                                  float(w[i]), float(h[i])))
+
+        # ================= 3. scoring closure =================
+        def expand(tree):
+            X = np.zeros(n)
+            Y = np.zeros(n)
+            W = np.zeros(n)
+            H = np.zeros(n)
+            for v in range(M):
+                d = tree.member_dims(v)
+                o = tree.member_offs(v)
+                xv, yv = tree.xu[v], tree.yu[v]
+                for k, gi in enumerate(tree.members[v]):
+                    X[gi] = xv + o[k, 0]
+                    Y[gi] = yv + o[k, 1]
+                    W[gi] = d[k, 0]
+                    H[gi] = d[k, 1]
+            for i, (fx, fy) in frozen_abs.items():
+                X[i], Y[i], W[i], H[i] = fx, fy, w[i], h[i]
             for i in range(n):
                 if pre[i]:
-                    prx[i], pry[i] = tp[i, 0], tp[i, 1]
-            arr = v1._push_apart(list(zip(prx, pry)), w, h)
-            ax = np.array([a[0] for a in arr])
-            ay = np.array([a[1] for a in arr])
-            if self._feasible([(float(ax[i]), float(ay[i]), float(w[i]), float(h[i]))
-                               for i in range(n)], area, con, tp, fixed, pre):
-                starts.append((ax.copy(), ay.copy(), w.copy(), h.copy(), "pred"))
+                    X[i], Y[i], W[i], H[i] = tp[i, 0], tp[i, 1], tp[i, 2], tp[i, 3]
+            return X, Y, W, H
+
+        def evaluate(X, Y, W, H):
+            cx, cy = X + W / 2, Y + H / 2
+            hp = _hpwl(cx, cy, bi, bj, bw, pi, pli, pw, ppx, ppy)
+            ar = _bbox_area(X, Y, W, H)
+            gv = _group_excess(np.stack([X, Y, W, H], 1), clusters)
+            bv = _boundary_viol(X, Y, W, H, bcode, bidx)
+            mv = _mib_viol(W, H, cl_mib)
+            v = gv + bv + mv
+            vrel = v / max(n_soft, 1)
+            hg = max(0.0, (hp - hpwl_ref) / hpwl_ref)
+            ag = max(0.0, (ar - gt_area) / gt_area)
+            q = 1.0 + 0.5 * (hg + ag)
+            self.dbg = dict(hg=hg, ag=ag, vrel=vrel, hpwl=hp, bbox=ar,
+                            n_soft=n_soft, viol=v, grp=gv, bnd=bv, mib=mv)
+            return q * math.exp(2.0 * vrel)
+
+        # ---- unit-level connectivity (BFS warm-start + directed SA move) ----
+        unit_of = -np.ones(n, dtype=int)
+        for v, mem in enumerate(node_members):
+            for j in mem:
+                unit_of[j] = v
+        adj = {}
+        deg = np.zeros(M)
+        for a, b, wt in zip(bi, bj, bw):
+            ua = int(unit_of[a])
+            ub = int(unit_of[b])
+            if ua < 0 or ub < 0 or ua == ub:
+                continue
+            adj.setdefault(ua, {})[ub] = adj.setdefault(ua, {}).get(ub, 0.0) + float(wt)
+            adj.setdefault(ub, {})[ua] = adj.setdefault(ub, {}).get(ua, 0.0) + float(wt)
+            deg[ua] += float(wt)
+            deg[ub] += float(wt)
+        nb = np.full(M, -1, dtype=int)
+        for u in range(M):
+            if adj.get(u):
+                nb[u] = max(adj[u].items(), key=lambda kv: kv[1])[0]
+        bfs_order = []
+        seen = set()
+        if M > 0:
+            seed = int(np.argmax(deg)) if deg.max() > 0 else 0
+            q = [seed]
+            seen.add(seed)
+            while q:
+                x = q.pop(0)
+                bfs_order.append(x)
+                for y, _w in sorted(adj.get(x, {}).items(), key=lambda kv: -kv[1]):
+                    if y not in seen:
+                        seen.add(y)
+                        q.append(y)
+            for v in sorted(range(M), key=lambda v: -deg[v]):
+                if v not in seen:
+                    seen.add(v)
+                    bfs_order.append(v)
+
+        snapable = np.ones(n, dtype=bool)
+        for cl in clusters:
+            snapable[cl] = False
+        snapable[pre] = False
+
+        def improve_boundary(Xb, Yb, Wb, Hb, cur, tree):
+            b0 = evaluate(Xb, Yb, Wb, Hb)
+            v0 = self.dbg['vrel']
+            g0 = self.dbg['grp']
+            if FLOORSET_V3_BOUNDARY == "1":
+                Xs, Ys = _snap_boundary(Xb, Yb, Wb, Hb, bcode, bidx, snapable)
+                ss = evaluate(Xs, Ys, Wb, Hb)
+                if ss < cur and self.dbg['grp'] <= g0 + 1e-12:
+                    Xb, Yb, cur = Xs, Ys, ss
+            units = [list(m) for m in tree.members]
+            uof = -np.ones(n, dtype=int)
+            for k, m in enumerate(units):
+                for j in m:
+                    uof[j] = k
+            Xa, Ya = _align_boundary(Xb, Yb, Wb, Hb, units, uof, bcode, bidx, pre)
+            if not (np.array_equal(Xa, Xb) and np.array_equal(Ya, Yb)):
+                sa = evaluate(Xa, Ya, Wb, Hb)
+                if (sa < cur and self.dbg['vrel'] <= v0 + 1e-12
+                        and self.dbg['grp'] <= g0 + 1e-12):
+                    Xb, Yb, cur = Xa, Ya, sa
+            return Xb, Yb, Wb, Hb, cur
+
+        # ================= 4. warm-start trees =================
+        warm_kind = FLOORSET_V3_WARM
+        cand_trees = []
+        try:
+            if warm_kind == "shelf":
+                cand_trees += [(("shelf"), t) for t in self._build_trees(
+                    "shelf", M, node_members, members, dims0, offs0, node_pred, pre_rects, est)]
+            elif warm_kind == "balanced":
+                cand_trees += [(("balanced"), t) for t in self._build_trees(
+                    "balanced", M, node_members, members, dims0, offs0, node_pred, pre_rects, est)]
+            else:  # auto: shelf + BFS, pick best initial score
+                cand_trees += [(("shelf"), t) for t in self._build_trees(
+                    "shelf", M, node_members, members, dims0, offs0, node_pred, pre_rects, est)]
+                cand_trees += [(("bfs"), t) for t in self._build_trees(
+                    "bfs", M, node_members, members, dims0, offs0, node_pred, pre_rects, est,
+                    order=bfs_order)]
         except Exception:
             pass
-        # Arm B: boundary-shared clusters packed as edge strips (see _pack_edge)
-        if os.environ.get("V3_ARM_B", "0") == "1":
-            try:
-                eb = self._pack_edge(x, y, w, h, pre, bcode, clustv, area)
-                if eb is not None:
-                    ebx, eby = eb
-                    if self._feasible([(float(ebx[i]), float(eby[i]), float(w[i]), float(h[i]))
-                                       for i in range(n)], area, con, tp, fixed, pre):
-                        starts.append((ebx.copy(), eby.copy(), w.copy(), h.copy(), "edge"))
-            except Exception:
-                pass
+        if not cand_trees:
+            return None
 
-        if not use_multi:
-            starts = [min(starts, key=lambda s: score(s[0], s[1], s[2], s[3]))]
+        trees = []
+        for kind, t in cand_trees:
+            t.pack()
+            X, Y, W, H = expand(t)
+            s = evaluate(X, Y, W, H)
+            trees.append((s, t, kind, self.dbg['hg']))
+        trees.sort(key=lambda z: z[0])
+        best_score, tree, bkind, _ = trees[0]
+        tree.pack()
+        Xb, Yb, Wb, Hb = expand(tree)
+        evaluate(Xb, Yb, Wb, Hb)
+        self.dbg_init = dict(self.dbg)
+        self.dbg_init["hash"] = float(np.abs(np.round(Xb, 6)).sum())
+        self.dbg_warm = [(k, round(h, 4)) for _s, _t, k, h in trees]
+        best_pack = (Xb.copy(), Yb.copy(), Wb.copy(), Hb.copy())
+        Xb, Yb, Wb, Hb, best_score = improve_boundary(Xb, Yb, Wb, Hb, best_score, tree)
+        best_pack = (Xb.copy(), Yb.copy(), Wb.copy(), Hb.copy())
+        self.dbg_init["bnd_after"] = self.dbg['bnd']
 
-        # ---- Arm A: multi-start SA, split budget ----
+        # ================= 5. SA =================
         rng = np.random.default_rng(0)
+        t_end = time.time() + min(18.0, 3.0 + 0.08 * n)
         temp0, temp1 = 0.06, 0.004
-        per_budget = budget / max(len(starts), 1)
-        g_state = None
-        g_score = None
-        for sx0, sy0, sw0, sh0, _tag in starts:
-            x = sx0.copy()
-            y = sy0.copy()
-            w = sw0.copy()
-            h = sh0.copy()
-            _mb = bcode if os.environ.get("V3_ARM_B", "0") == "1" else None
-            x, y, w, h = self._merge_clusters(x, y, w, h, clusters, soft, n, _mb, pre)
-            cur = score(x, y, w, h)
-            best_state = (x.copy(), y.copy(), w.copy(), h.copy())
-            best_score = cur
-            t_start = time.time()
-            t_end = t_start + per_budget
-            span = max(0.1, per_budget)
-            while time.time() < t_end:
-                frac = min(1.0, (time.time() - t_start) / span)
-                T = temp0 * (temp1 / temp0) ** frac
-                i = int(soft_ids[rng.integers(len(soft_ids))])
-                kind = rng.integers(0, 100)
-                revert = None
+        t_start = time.time()
+        span = max(0.1, t_end - t_start)
+        cur = best_score
 
-                if kind < 55:  # directional shift
-                    tx, ty, wtot = 0.0, 0.0, 0.0
-                    if nbrs[i] and kind < 40:
-                        for (j, ww) in nbrs[i]:
-                            tx += ww * (x[j] + w[j] / 2)
-                            ty += ww * (y[j] + h[j] / 2)
-                            wtot += ww
-                    if wtot > 0:
-                        tx /= wtot
-                        ty /= wtot
-                    else:
-                        tgt = None
-                        for gi in clusters:
-                            if i in gi:
-                                tgt = gi
-                                break
-                        if tgt is None:
-                            tx, ty = (x + w / 2).mean(), (y + h / 2).mean()
-                        else:
-                            tx = (x[tgt] + w[tgt] / 2).mean()
-                            ty = (y[tgt] + h[tgt] / 2).mean()
-                    dx, dy = tx - (x[i] + w[i] / 2), ty - (y[i] + h[i] / 2)
-                    dist = math.hypot(dx, dy)
-                    if dist < 1e-9:
-                        continue
-                    step = min(float(rng.uniform(0.12, 1.1)) * scale, dist)
-                    nx = x[i] + dx / dist * step
-                    ny = y[i] + dy / dist * step
-                    if overlaps(i, nx, ny, w[i], h[i]):
-                        continue
-                    ox, oy = x[i], y[i]
-                    x[i], y[i] = nx, ny
-                    revert = ("xy", i, ox, oy)
+        def can_rotate(tree, v):
+            return all((not fixed[i] and not pre[i] and int(mibg[i]) == 0)
+                       for i in tree.members[v])
 
-                elif kind < 62:  # rotate
-                    if w[i] < 1e-9:
-                        continue
-                    nw, nh = h[i], w[i]
-                    if overlaps(i, x[i], y[i], nw, nh):
-                        continue
-                    ow, oh = w[i], h[i]
-                    w[i], h[i] = nw, nh
-                    revert = ("wh", i, ow, oh)
+        while time.time() < t_end:
+            frac = min(1.0, (time.time() - t_start) / span)
+            T = temp0 * (temp1 / temp0) ** frac
+            snap = tree.snapshot()
+            kind = int(rng.integers(0, 100))
+            moved = False
+            if kind < 42:  # rotate a node (if no fixed/MIB member)
+                v = int(rng.integers(M))
+                if can_rotate(tree, v):
+                    tree.rotate(v)
+                    moved = True
+            elif kind < 64:  # detach/reattach subtree (random parent)
+                v = int(rng.integers(M))
+                if v != tree.root:
+                    side = int(rng.integers(2))
+                    moved = tree.move_subtree(v, side, list(range(M)))
+            elif kind < 80:  # swap payloads
+                v = int(rng.integers(M))
+                u = int(rng.integers(M))
+                if v != u:
+                    tree.swap_payload(v, u)
+                    moved = True
+            else:  # P3: HPWL-directed reattach toward strongest b2b neighbor
+                v = int(rng.integers(M))
+                u = int(nb[v]) if M > 0 else -1
+                if u >= 0 and v != tree.root:
+                    side = int(rng.integers(2))
+                    moved = tree.move_subtree(v, side, [u])
+                    if not moved:
+                        moved = tree.move_subtree(v, 1 - side, [u])
+            if not moved:
+                tree.restore(snap)
+                continue
+            tree.pack()
+            X, Y, W, H = expand(tree)
+            if _max_overlap(X, Y, W, H) is not None:
+                tree.restore(snap)
+                continue
+            ns = evaluate(X, Y, W, H)
+            if ns < best_score:
+                best_score = ns
+                best_pack = (X.copy(), Y.copy(), W.copy(), H.copy())
+            if ns <= cur or rng.random() < math.exp(-(ns - cur) / max(T, 1e-6)):
+                cur = ns
+            else:
+                tree.restore(snap)
 
-                elif kind < 76:  # aspect nudge (area preserved)
-                    f = math.exp(float(rng.normal(0, 0.12)))
-                    nw, nh = w[i] * f, h[i] / f
-                    if overlaps(i, x[i], y[i], nw, nh):
-                        continue
-                    ow, oh = w[i], h[i]
-                    w[i], h[i] = nw, nh
-                    revert = ("wh", i, ow, oh)
+        Xb, Yb, Wb, Hb = best_pack
+        best_score = evaluate(Xb, Yb, Wb, Hb)
+        Xb, Yb, Wb, Hb, best_score = improve_boundary(Xb, Yb, Wb, Hb, best_score, tree)
+        best_pack = (Xb.copy(), Yb.copy(), Wb.copy(), Hb.copy())
 
-                elif kind < 88:  # swap positions of two soft blocks
-                    j = int(soft_ids[rng.integers(len(soft_ids))])
-                    if j == i:
-                        continue
-                    xi, yi = x[i], y[i]
-                    xi2, yi2 = x[j], y[j]
-                    x[i], y[i] = xi2, yi2
-                    x[j], y[j] = xi, yi
-                    bad = False
-                    for k in (i, j):
-                        ox = np.minimum(x[k] + w[k], x + w) - np.maximum(x[k], x)
-                        oy = np.minimum(y[k] + h[k], y + h) - np.maximum(y[k], y)
-                        ov = (ox > 1e-6) & (oy > 1e-6)
-                        ov[i] = False
-                        ov[j] = False
-                        if ov.any():
-                            bad = True
-                            break
-                    if bad:
-                        x[i], y[i] = xi, yi
-                        x[j], y[j] = xi2, yi2
-                        continue
-                    revert = ("swap", i, j, xi, yi, xi2, yi2)
+        # ================= 6. self-check + finalize =================
+        ov = _max_overlap(Xb, Yb, Wb, Hb)
+        if ov is not None:
+            raise AssertionError(f"v3 overlap after repack: {ov}")
 
-                else:  # cluster component translate
-                    tgt = None
-                    for gi in clusters:
-                        if i in gi:
-                            tgt = gi
-                            break
-                    if tgt is None or len(tgt) < 2:
-                        continue
-                    comps = self._comp_groups(np.stack([x, y, w, h], 1)[tgt])
-                    if len(comps) <= 1:
-                        continue
-                    comp = comps[int(rng.integers(len(comps)))]
-                    moved = [int(tgt[c]) for c in comp]
-                    tx = (x[tgt] + w[tgt] / 2).mean()
-                    ty = (y[tgt] + h[tgt] / 2).mean()
-                    cxx = (x[moved] + w[moved] / 2).mean()
-                    cyy = (y[moved] + h[moved] / 2).mean()
-                    dx, dy = tx - cxx, ty - cyy
-                    dist = math.hypot(dx, dy)
-                    if dist < 1e-9:
-                        continue
-                    step = min(float(rng.uniform(0.15, 0.9)) * scale, dist)
-                    ddx, ddy = dx / dist * step, dy / dist * step
-                    ok = True
-                    for j in moved:
-                        if overlaps(j, x[j] + ddx, y[j] + ddy, w[j], h[j]):
-                            ok = False
-                            break
-                    if not ok:
-                        continue
-                    for j in moved:
-                        x[j] += ddx
-                        y[j] += ddy
-                    revert = ("comp", moved, ddx, ddy)
-
-                ns = score(x, y, w, h)
-                if ns < best_score:
-                    best_score = ns
-                    best_state = (x.copy(), y.copy(), w.copy(), h.copy())
-                accept = ns <= cur or rng.random() < math.exp(-(ns - cur) / max(T, 1e-6))
-                if accept:
-                    cur = ns
-                elif revert is not None:
-                    self._revert(revert, x, y, w, h)
-
-            if g_score is None or best_score < g_score:
-                g_score = best_score
-                g_state = best_state
-
-        bx, by, bw_, bh = g_state
-        if os.environ.get("V3_COMPACT", "0") == "1":
-            kx, ky = self._compact(bx, by, bw_, bh, soft, bcode)
-            if score(kx, ky, bw_, bh) < g_score:
-                bx, by = kx, ky
-                g_score = score(bx, by, bw_, bh)
-        cand = [(float(bx[i]), float(by[i]), float(bw_[i]), float(bh[i])) for i in range(n)]
+        cand = [(float(Xb[i]), float(Yb[i]), float(Wb[i]), float(Hb[i])) for i in range(n)]
+        self.dbg_sa = dict(self.dbg)
+        self.dbg_repair = False
         if not self._feasible(cand, area, con, tp, fixed, pre):
-            cand = self._repair(cand, area, con, tp, fixed, pre, bw_, bh)
+            cand = self._repair(cand, area, con, tp, fixed, pre, Wb, Hb)
+            self.dbg_repair = True
         if not self._feasible(cand, area, con, tp, fixed, pre):
             return None
-        if score(bx, by, bw_, bh) > base_score * 1.001:
-            return None
+        self.used_v3 = True
         return cand
 
     # ------------------------------------------------------------------
     @staticmethod
-    def _macro_shelf(mem, w, h, area):
-        """Shelf-pack cluster members from x=0 (union is connected by
-        construction: each row starts at x=0 and touches the row below)."""
-        total = float(sum(area[i] for i in mem))
+    def _shelf_unit(mem, w, h, pred_x, pred_y):
+        """Shelf-pack cluster members edge-to-edge from (0,0), zero gap.
+
+        Rows start at x=0 and stack vertically -> the union is one connected
+        component by construction (grouping violation 0).  Column width target
+        is swept to minimise the unit bbox area (prefer a shape close to the
+        predicted cluster outline).
+        """
+        total = float(sum(w[i] * h[i] for i in mem))
         best = None
-        for c in (0.9, 1.1, 1.4, 1.9):
-            Wg = max(math.sqrt(max(total, 1e-6)) * c, max(w[i] for i in mem))
+        ar = 1.0
+        ex = pred_x[mem].max() - pred_x[mem].min()
+        ey = pred_y[mem].max() - pred_y[mem].min()
+        if ex > 1e-9:
+            ar = max(0.15, min(6.0, ey / ex))
+        for c in (0.7, 0.85, 1.0, 1.15, 1.4, 1.7):
+            Wt = max(math.sqrt(total) * c, max(w[i] for i in mem))
             order = sorted(mem, key=lambda i: -h[i])
-            xc = yc = rh = 0.0
+            xc = yc = rh = best_w = 0.0
             offs = {}
             for i in order:
-                if xc > 0 and xc + w[i] > Wg + 1e-9:
+                if xc > 1e-9 and xc + w[i] > Wt + 1e-9:
+                    best_w = max(best_w, xc)
                     yc += rh
                     xc = 0.0
                     rh = 0.0
                 offs[i] = (xc, yc)
                 xc += w[i]
                 rh = max(rh, h[i])
-            Wm = max(offs[i][0] + w[i] for i in mem)
-            Hm = yc + rh
-            if best is None or Wm * Hm < best[0]:
-                best = (Wm * Hm, offs, Wm, Hm)
-        return best
-
-    def _macro_pack(self, mem, w, h, area):
-        """Tighter alternative to shelf: width-constrained BL, accept only if
-        the resulting union is a single connected component; else shelf."""
-        total = float(sum(area[i] for i in mem))
-        best = None
-        for c in (0.85, 1.0, 1.2, 1.45, 1.8):
-            W = max(math.sqrt(max(total, 1e-6)) * c, max(w[i] for i in mem))
-            order = sorted(mem, key=lambda i: -h[i])
-            res = v1._bl_place(order, w, h, [], np.zeros(len(w)), np.zeros(len(w)), W)
-            ox = min(res[i][0] for i in mem)
-            oy = min(res[i][1] for i in mem)
-            rects = np.array([[res[i][0] - ox, res[i][1] - oy, w[i], h[i]]
-                              for i in mem])
-            if _components(rects) != 1:
-                continue
-            Wm = float((rects[:, 0] + rects[:, 2]).max())
-            Hm = float((rects[:, 1] + rects[:, 3]).max())
-            if best is None or Wm * Hm < best[0]:
-                offs = {mem[k]: (float(rects[k, 0]), float(rects[k, 1]))
-                        for k in range(len(mem))}
-                best = (Wm * Hm, offs, Wm, Hm)
-        if best is None:
-            return self._macro_shelf(mem, w, h, area)
-        return best
-
-    @staticmethod
-    def _bands_c(n, w, h, bcode, core, cx0, cy0, cx1, cy1, clustv):
-        """v1._bands but stacks same-cluster members contiguously on each edge
-        so boundary-flagged cluster members stay connected."""
-        in_left, in_right, in_bottom, in_top = [], [], [], []
-        for i in range(n):
-            c = int(bcode[i])
-            if c == 0 or i in core:
-                continue
-            left, right, top, bot = (c & 1), (c & 2), (c & 4), (c & 8)
-            if left and not right:
-                in_left.append(i)
-            elif right and not left:
-                in_right.append(i)
-            elif bot and not top:
-                in_bottom.append(i)
-            elif top and not bot:
-                in_top.append(i)
-            else:
-                in_top.append(i)
-        Wl = max([w[i] for i in in_left], default=0.0)
-        Wr = max([w[i] for i in in_right], default=0.0)
-        Hb = max([h[i] for i in in_bottom], default=0.0)
-        Ht = max([h[i] for i in in_top], default=0.0)
-        xmin, xmax = cx0 - Wl, cx1 + Wr
-        ymin, ymax = cy0 - Hb, cy1 + Ht
-        pos = {}
-        for side, lst in (("L", in_left), ("R", in_right)):
-            low = [i for i in lst if (bcode[i] & 8)
-                   and (bcode[i] & (1 if side == "L" else 2))]
-            high = [i for i in lst if (bcode[i] & 4)
-                    and (bcode[i] & (1 if side == "L" else 2))]
-            others = [i for i in lst if i not in low and i not in high]
-            others.sort(key=lambda i: (0 if clustv[i] <= 0 else 1,
-                                       clustv[i], -h[i]))
-            ypos = v1._first_fit(others, ymin, ymax, lambda i: h[i],
-                                 low_pin=low, high_pin=high)
-            for i in lst:
-                xx = xmin if side == "L" else (xmax - w[i])
-                pos[i] = (xx, ypos[i], w[i], h[i])
-        for side, lst in (("B", in_bottom), ("T", in_top)):
-            low = [i for i in lst if (bcode[i] & 1)]
-            high = [i for i in lst if (bcode[i] & 2)]
-            others = [i for i in lst if i not in low and i not in high]
-            others.sort(key=lambda i: (0 if clustv[i] <= 0 else 1,
-                                       clustv[i], -w[i]))
-            xpos = v1._first_fit(others, cx0, cx1, lambda i: w[i],
-                                 low_pin=low, high_pin=high)
-            for i in lst:
-                yy = ymin if side == "B" else (ymax - h[i])
-                pos[i] = (xpos[i], yy, w[i], h[i])
-        return pos
-
-    @staticmethod
-    def _bl_place_guided(order, w, h, fixed_rects, target_x, target_y, W, lam):
-        """Skyline pick minimising y + lam*|centre - target_x|, so larger lam
-        follows the model's predicted (GT-imitated) x positions more closely."""
-        placed = [(float(x), float(y), float(rw), float(rh))
-                  for (x, y, rw, rh) in fixed_rects]
-        res = {}
-        for idx in order:
-            bw, bh = w[idx], h[idx]
-            tx = target_x[idx]
-            hi = max(0.0, W - bw)
-            cands = {0.0, tx - bw / 2.0}
-            for (px, py, pw, ph) in placed:
-                cands.add(px + pw)
-                cands.add(px - bw)
-            best = None
-            for cx in cands:
-                if cx < -1e-9:
-                    continue
-                cx = min(cx, hi)
-                y = 0.0
-                for (px, py, pw, ph) in placed:
-                    if cx < px + pw - 1e-9 and cx + bw > px + 1e-9:
-                        y = max(y, py + ph)
-                sc = y + lam * abs(cx + bw / 2.0 - tx)
-                if best is None or sc < best[0]:
-                    best = (sc, cx, y)
-            if best is None:
-                best = (0.0, 0.0, 0.0)
-            _, cx, y = best
-            res[idx] = (cx, y, bw, bh)
-            placed.append((cx, y, bw, bh))
-        return res
-
-    def _pack_cluster_first(self, x0, y0, w, h, pre, bcode, clustv, area,
-                            lam=0.0):
-        """Pack clusters as connected macro-units, then skyline-place units.
-
-        Returns (x, y) arrays for all blocks (boundary blocks via bands) or
-        None.  Only positions change; w/h are untouched.
-        """
-        n = len(w)
-        placed = {i: (x0[i], y0[i]) for i in range(n) if pre[i]}
-        assigned = set(placed.keys())
-        units = []
-        for g in np.unique(clustv[clustv > 0]):
-            mem = [int(i) for i in np.where(clustv == g)[0]
-                   if not pre[i] and bcode[i] == 0]
-            if len(mem) >= 2:
-                _, offs, Wm, Hm = self._macro_pack(mem, w, h, area)
-                units.append({"mem": mem, "offs": offs, "W": Wm, "H": Hm,
-                              "tx": float(np.mean([x0[i] + w[i] / 2 for i in mem])),
-                              "ty": float(np.mean([y0[i] + h[i] / 2 for i in mem]))})
-                assigned.update(mem)
-            elif len(mem) == 1:
-                i = mem[0]
-                units.append({"mem": [i], "offs": None, "W": w[i], "H": h[i],
-                              "tx": x0[i] + w[i] / 2, "ty": y0[i] + h[i] / 2})
-                assigned.add(i)
-        for i in range(n):
-            if pre[i] or bcode[i] != 0 or i in assigned:
-                continue
-            units.append({"mem": [i], "offs": None, "W": w[i], "H": h[i],
-                          "tx": x0[i] + w[i] / 2, "ty": y0[i] + h[i] / 2})
-        if not units:
-            return None
-        U = len(units)
-        uw = np.array([u["W"] for u in units])
-        uh = np.array([u["H"] for u in units])
-        ux = np.array([u["tx"] for u in units])
-        uy = np.array([u["ty"] for u in units])
-        order = sorted(range(U), key=lambda k: (uy[k], ux[k]))
-        pre_rects = [(x0[i], y0[i], w[i], h[i]) for i in range(n) if pre[i]]
-        est = math.sqrt(max(float(area.sum()), 1e-6))
-        maxu = float(max(uw.max(), uh.max(), 1e-6))
-        best = None
-        for c in (0.8, 0.95, 1.1, 1.3, 1.6, 2.0):
-            W = max(est * c, maxu)
-            res = (self._bl_place_guided(order, uw, uh, pre_rects, ux, uy, W, lam)
-                   if lam > 0 else
-                   v1._bl_place(order, uw, uh, pre_rects, ux, uy, W))
-            xs, ys = {}, {}
-            for k, u in enumerate(units):
-                ox, oy = res[k][0], res[k][1]
-                if u["offs"] is None:
-                    i = u["mem"][0]
-                    xs[i] = ox
-                    ys[i] = oy
-                else:
-                    for i in u["mem"]:
-                        dx, dy = u["offs"][i]
-                        xs[i] = ox + dx
-                        ys[i] = oy + dy
-            core = set(xs.keys()) | set(placed.keys())
-            prei = [i for i in range(n) if pre[i]]
-            cx0 = min(list(xs.values()) + [x0[i] for i in prei])
-            cy0 = min(list(ys.values()) + [y0[i] for i in prei])
-            cx1 = max([xs[i] + w[i] for i in xs] + [x0[i] + w[i] for i in prei])
-            cy1 = max([ys[i] + h[i] for i in ys] + [y0[i] + h[i] for i in prei])
-            band = self._bands_c(n, w, h, bcode, core, cx0, cy0, cx1, cy1, clustv)
-            for i, r in band.items():
-                xs[i] = r[0]
-                ys[i] = r[1]
-            for i, (px, py) in placed.items():
-                xs[i] = px
-                ys[i] = py
-            if len(xs) < n:
-                continue
-            xa = np.array([xs[i] for i in range(n)])
-            ya = np.array([ys[i] for i in range(n)])
-            bb = float((xa + w).max() - xa.min()) * float((ya + h).max() - ya.min())
-            if best is None or bb < best[0]:
-                best = (bb, xa, ya)
-        if best is None:
-            return None
-        return best[1], best[2]
+            best_w = max(best_w, xc)
+            yc += rh
+            W, H = best_w, yc
+            # prefer low bbox area, tie-break toward predicted aspect
+            s = W * H + 0.05 * abs((H / max(W, 1e-9)) - ar) * W * H
+            if best is None or s < best[0]:
+                best = (s, offs, W, H)
+        _, offs, W, H = best
+        md = np.array([[w[i], h[i]] for i in mem])
+        mo = np.array([offs[i] for i in mem])
+        return md, mo, W, H
 
     # ------------------------------------------------------------------
     @staticmethod
-    def _snap_boundary(x, y, w, h, bcode, bidx):
-        """Move boundary-flagged blocks onto their required bbox edges when it
-        does not create an overlap (reduces V_boundary)."""
-        x, y = x.copy(), y.copy()
-        for _ in range(3):
-            xmin, ymin = x.min(), y.min()
-            xmax, ymax = (x + w).max(), (y + h).max()
-            moved = False
-            for i in bidx:
-                c = bcode[i]
-                nx, ny = x[i], y[i]
-                if c & 1:
-                    nx = xmin
-                elif c & 2:
-                    nx = xmax - w[i]
-                if c & 8:
-                    ny = ymin
-                elif c & 4:
-                    ny = ymax - h[i]
-                if abs(nx - x[i]) < 1e-12 and abs(ny - y[i]) < 1e-12:
-                    continue
-                ox = np.minimum(nx + w[i], x + w) - np.maximum(nx, x)
-                oy = np.minimum(ny + h[i], y + h) - np.maximum(ny, y)
-                ov = (ox > 1e-6) & (oy > 1e-6)
-                ov[i] = False
-                if not ov.any():
-                    x[i], y[i] = nx, ny
-                    moved = True
-            if not moved:
-                break
-        return x, y
+    def _build_trees(kind, M, node_members, members, dims0, offs0, node_pred,
+                     pre_rects, est, order=None):
+        """Return candidate warm-start trees for `kind` in {"shelf","bfs",
+        "balanced","both"} (a list).  `order` overrides the within-row fill
+        order (used by BFS)."""
+        out = []
+        if kind in ("shelf", "bfs", "both"):
+            if order is None:
+                order = sorted(range(M), key=lambda v: (-node_pred[v, 1], node_pred[v, 0]))
+            resort = kind != "bfs"
+            for c in (0.9, 1.1, 1.4):
+                tree = _BStar(members, dims0, offs0, pre_rects)
+                L, R, P = tree.L, tree.R, tree.P
+                L[:] = -1
+                R[:] = -1
+                P[:] = -1
+                Wrow = max(est * c, 1.0)
+                rows = []
+                cur = []
+                cw = 0.0
+                for v in order:
+                    wv = tree.nw[v]
+                    if cur and cw + wv > Wrow:
+                        rows.append(cur)
+                        cur = []
+                        cw = 0.0
+                    cur.append(v)
+                    cw += wv
+                if cur:
+                    rows.append(cur)
+                if resort:
+                    for r in rows:
+                        r.sort(key=lambda v: node_pred[v, 0])
+                for r in range(len(rows)):
+                    row = rows[r]
+                    for k in range(1, len(row)):
+                        L[row[k - 1]] = row[k]
+                        P[row[k]] = row[k - 1]
+                    if r > 0:
+                        R[rows[r - 1][0]] = row[0]
+                        P[row[0]] = rows[r - 1][0]
+                tree.root = rows[0][0]
+                tree.L[:] = np.array([L[v] for v in range(M)])
+                tree.R[:] = np.array([R[v] for v in range(M)])
+                tree.P[:] = np.array([P[v] for v in range(M)])
+                out.append(tree)
+        if kind in ("balanced", "both"):
+            tree = _BStar(members, dims0, offs0, pre_rects)
+            L, R, P = tree.L, tree.R, tree.P
+            L[:] = -1
+            R[:] = -1
+            P[:] = -1
+            order = sorted(range(M), key=lambda v: node_pred[v, 0])
+
+            def build(lo, hi):
+                if lo >= hi:
+                    return -1
+                mid = (lo + hi) // 2
+                v = order[mid]
+                l = build(lo, mid)
+                r = build(mid + 1, hi)
+                L[v] = l
+                R[v] = r
+                if l >= 0:
+                    P[l] = v
+                if r >= 0:
+                    P[r] = v
+                return v
+
+            root = build(0, M)
+            tree.root = root if root >= 0 else 0
+            out.append(tree)
+        return out
 
     # ------------------------------------------------------------------
-    @staticmethod
-    def _comp_groups(rect):
-        m = len(rect)
-        groups = []
-        seen = np.zeros(m, dtype=bool)
-        x, y, w, h = rect[:, 0], rect[:, 1], rect[:, 2], rect[:, 3]
-        x1, y1 = x + w, y + h
-        ox = np.minimum(x1[:, None], x1[None, :]) - np.maximum(x[:, None], x[None, :])
-        oy = np.minimum(y1[:, None], y1[None, :]) - np.maximum(y[:, None], y[None, :])
-        aov = np.clip(ox, 0, None) * np.clip(oy, 0, None)
-        tv = (np.abs(x1[:, None] - x[None, :]) < EPS) | (np.abs(x[:, None] - x1[None, :]) < EPS)
-        th = (np.abs(y1[:, None] - y[None, :]) < EPS) | (np.abs(y[:, None] - y1[None, :]) < EPS)
-        conn = (aov > 1e-9) | (tv & (oy > EPS)) | (th & (ox > EPS))
-        for s in range(m):
-            if seen[s]:
-                continue
-            comp = []
-            stack = [s]
-            seen[s] = True
-            while stack:
-                u = stack.pop()
-                comp.append(u)
-                for v in np.where(conn[u] & ~seen)[0]:
-                    seen[v] = True
-                    stack.append(int(v))
-            groups.append(comp)
-        return groups
-
-    @staticmethod
-    def _revert(rev, x, y, w, h):
-        if rev[0] == "xy":
-            _, i, ox, oy = rev
-            x[i], y[i] = ox, oy
-        elif rev[0] == "wh":
-            _, i, ow, oh = rev
-            w[i], h[i] = ow, oh
-        elif rev[0] == "swap":
-            _, i, j, xi, yi, xj, yj = rev
-            x[i], y[i], x[j], y[j] = xi, yi, xj, yj
-        elif rev[0] == "comp":
-            _, moved, ddx, ddy = rev
-            for j in moved:
-                x[j] -= ddx
-                y[j] -= ddy
-
-    @staticmethod
-    def _merge_clusters(x, y, w, h, clusters, soft, n, bcode=None, pre=None):
-        """Greedily translate cluster components toward their cluster centroid."""
-        for tgt in clusters:
-            if len(tgt) < 2:
-                continue
-            for _ in range(len(tgt)):
-                rect = np.stack([x, y, w, h], 1)
-                comps = MyOptimizer._comp_groups(rect[tgt])
-                if len(comps) <= 1:
-                    break
-                # move every component except the largest toward the centroid
-                order = sorted(range(len(comps)), key=lambda c: -len(comps[c]))
-                big = [int(tgt[c]) for c in comps[order[0]]]
-                cx = (x[big] + w[big] / 2).mean()
-                cy = (y[big] + h[big] / 2).mean()
-                progressed = False
-                for c in order[1:]:
-                    moved = [int(tgt[k]) for k in comps[c]]
-                    if bcode is not None and any(int(bcode[k]) != 0 for k in moved):
-                        continue
-                    if pre is not None and any(bool(pre[k]) for k in moved):
-                        continue
-                    mx = (x[moved] + w[moved] / 2).mean()
-                    my = (y[moved] + h[moved] / 2).mean()
-                    dx, dy = cx - mx, cy - my
-                    dist = math.hypot(dx, dy)
-                    if dist < 1e-9:
-                        continue
-                    # step until it would overlap; binary-ish with shrinking step
-                    for f in (1.0, 0.5, 0.25, 0.1):
-                        ddx, ddy = dx * f, dy * f
-                        ok = True
-                        for j in moved:
-                            nx = x[j] + ddx
-                            ny = y[j] + ddy
-                            ox = np.minimum(nx + w[j], x + w) - np.maximum(nx, x)
-                            oy = np.minimum(ny + h[j], y + h) - np.maximum(ny, y)
-                            ov = (ox > 1e-6) & (oy > 1e-6)
-                            ov[moved] = False
-                            if ov.any():
-                                ok = False
-                                break
-                        if ok and (abs(ddx) + abs(ddy) > 1e-9):
-                            for j in moved:
-                                x[j] += ddx
-                                y[j] += ddy
-                            progressed = True
-                            break
-                if not progressed:
-                    break
-        return x, y, w, h
-
-    @staticmethod
-    def _feasible(cand, area, con, tp, fixed, pre):
+    def _feasible(self, cand, area, con, tp, fixed, pre):
         ov = check_overlap(cand)
         skip = set(np.nonzero(fixed | pre)[0].tolist())
         av = check_area_tolerance(cand, torch.as_tensor(area), skip_indices=skip)
         dv = check_dimension_hard_constraints(
             cand, [tuple(r) for r in tp.tolist()], torch.as_tensor(con), len(cand))
+        self.dbg_feas = (ov, av, dv)
         return ov == 0 and av == 0 and dv == 0
 
     @staticmethod
@@ -870,41 +994,34 @@ class MyOptimizer(FloorplanOptimizer):
         arr = v1._push_apart(arr, w, h)
         return [(arr[i][0], arr[i][1], w[i], h[i]) for i in range(len(cand))]
 
-    @staticmethod
-    def _compact(x, y, w, h, soft, bcode, iters=3):
-        """Greedy left/down compaction of non-boundary soft blocks (reduces
-        bbox area / HPWL); boundary blocks are left in place."""
-        x, y = x.copy(), y.copy()
-        order = np.where(soft)[0]
 
-        def ov(i, nx, ny):
-            ox = np.minimum(nx + w[i], x + w) - np.maximum(nx, x)
-            oy = np.minimum(ny + h[i], y + h) - np.maximum(ny, y)
-            o = (ox > 1e-6) & (oy > 1e-6)
-            o[i] = False
-            return o.any()
+# =============================================================================
+# self-test: O(n^2) no-overlap assertion on >= 6 validation cases
+# =============================================================================
+def _selftest():
+    from iccad2026_evaluate import ContestEvaluator  # noqa: E402
+    ev = ContestEvaluator(data_path=_HERE.parent,
+                          verbose=False)
+    ev._load_dataset()
+    ds = ev.dataset
+    picks = [0, 19, 39, 59, 79, 99]
+    opt = MyOptimizer(verbose=False)
+    for idx in picks:
+        sample = ds[idx]
+        inputs, labels = sample["input"], sample["label"]
+        area_target, b2b, p2b, pins, cons = inputs
+        n = int((area_target != -1).sum().item())
+        pos = opt.solve(n, area_target, b2b, p2b, pins, cons, None)
+        X = np.array([p[0] for p in pos])
+        Y = np.array([p[1] for p in pos])
+        W = np.array([p[2] for p in pos])
+        H = np.array([p[3] for p in pos])
+        ov = _max_overlap(X, Y, W, H)
+        assert ov is None, f"idx={idx} overlap {ov}"
+        ar = np.sum(W * H)
+        print(f"[selftest] idx={idx} n={n} no-overlap OK  bbox={_bbox_area(X, Y, W, H):.3f}")
+    print("[selftest] all cases passed")
 
-        for _ in range(iters):
-            moved = False
-            for i in order:
-                if int(bcode[i]) != 0:
-                    continue
-                yov = (np.minimum(y[i] + h[i], y + h) - np.maximum(y[i], y)) > 1e-6
-                cands = np.append(x[yov] + w[yov], 0.0)
-                cands = np.sort(cands[cands <= x[i] - 1e-9])[::-1]
-                for nx in cands:
-                    if not ov(i, float(nx), y[i]):
-                        x[i] = float(nx)
-                        moved = True
-                        break
-                xov = (np.minimum(x[i] + w[i], x + w) - np.maximum(x[i], x)) > 1e-6
-                cands = np.append(y[xov] + h[xov], 0.0)
-                cands = np.sort(cands[cands <= y[i] - 1e-9])[::-1]
-                for ny in cands:
-                    if not ov(i, x[i], float(ny)):
-                        y[i] = float(ny)
-                        moved = True
-                        break
-            if not moved:
-                break
-        return x, y
+
+if __name__ == "__main__":
+    _selftest()

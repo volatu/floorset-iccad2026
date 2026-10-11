@@ -1,18 +1,24 @@
 """Re-score frozen v1/v2 solutions with REAL beta median runtimes (RuntimeFactor != 1).
 Uses official compute_cost/compute_total_score for exact semantics."""
-import csv, json, sys
-sys.path.insert(0, "/home/almalinux/Learning/CAD/FloorSet/iccad2026contest")
+import csv
+import json
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "iccad2026contest"))
+
 from iccad2026_evaluate import compute_cost, compute_total_score
 
 MED = {}
-with open("/home/almalinux/Learning/CAD/FloorSet/C_median_runtimes_beta_hidden_update.csv") as f:
+with (REPO / "C_median_runtimes_beta_hidden_update.csv").open() as f:
     for row in csv.DictReader(f):
         MED[int(row["test_id"])] = float(row["median_runtime_s"])
 assert len(MED) == 100
 
 for name, local_total in [("v1", 3.2591), ("v2", 2.5063)]:
     path = {"v1": "my_optimizer_results.json", "v2": "my_optimizer_v2_results.json"}[name]
-    d = json.load(open(path))
+    d = json.loads((REPO / path).read_text())
     new_costs, blocks, rs, adjs = [], [], [], []
     for tr in d["test_results"]:
         med = MED[tr["test_id"]]

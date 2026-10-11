@@ -4,10 +4,13 @@ cluster-member pair adjacency rate, avg interfaces per block."""
 import glob, random, math
 import numpy as np
 import torch
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
 
 random.seed(0)
-ROOT = "/home/almalinux/Learning/CAD/FloorSet/LiteTensorDataSubset/floorset_lite"
-files = sorted(glob.glob(f"{ROOT}/worker_*/*.th"))
+ROOT = REPO / "LiteTensorDataSubset" / "floorset_lite"
+files = sorted(ROOT.glob("worker_*/*.th"))
 random.shuffle(files)
 files = files[:16]  # ~1792 layouts
 

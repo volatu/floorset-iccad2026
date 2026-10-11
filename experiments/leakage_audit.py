@@ -1,15 +1,17 @@
 """Leakage audit: do any of the 100 validation layouts appear in the 89,600-sample training subset?
 Fingerprint = sorted rounded area-target vector (n>=21 random dims -> collision ~ only if identical)."""
-import glob, sys
+import sys
 import torch
+from pathlib import Path
 
-sys.path.insert(0, "/home/almalinux/Learning/CAD/FloorSet")
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
 from litetestLoader import FloorplanDatasetLiteTest
 
 def fp(a):
     return tuple(sorted(round(float(x), 3) for x in a))
 
-val = FloorplanDatasetLiteTest("/home/almalinux/Learning/CAD/FloorSet")
+val = FloorplanDatasetLiteTest(str(REPO))
 val_fps = {}
 for i in range(len(val)):
     area = val[i]['input'][0]
@@ -17,7 +19,7 @@ for i in range(len(val)):
     val_fps[fp(a)] = i
 print(f"validation: {len(val_fps)} unique fingerprints")
 
-files = sorted(glob.glob("/home/almalinux/Learning/CAD/FloorSet/LiteTensorDataSubset/floorset_lite/worker_*/*.th"))
+files = sorted((REPO / "LiteTensorDataSubset" / "floorset_lite").glob("worker_*/*.th"))
 train_fps, cnt, dup = set(), 0, 0
 for f in files:
     C = torch.load(f, weights_only=False)

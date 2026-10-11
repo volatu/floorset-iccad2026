@@ -40,7 +40,7 @@
 - GT 布局：100/100 满足硬约束；但 **90/100 的 GT 软约束 V_rel>0**（连参考解都不干净——软约束是真难点）
 - **打包密度（块面积和/GT bbox）= 0.954–0.987**：近完美密铺，重叠无关解基本等于"重构一个 tiling"，方块初始化的 SA 到不了这个密度
 - boundary bitmask 分布：{1:681, 2:496, 4:377, 8:451（单边）, 5/6/9/10:~100 每个（角落）}
-- 统计数据存于 `/tmp/opencode/case_stats.json`（含每案例 n、约束计数、GT baseline HPWL/面积、密度）
+- 统计数据存于 `outputs/case_stats.json`（含每案例 n、约束计数、GT baseline HPWL/面积、密度）
 
 ## 机会点（按性价比排序）
 
@@ -67,7 +67,7 @@ uv pip install -r iccad2026contest/requirements.txt
 cd iccad2026contest
 ../.venv/bin/python iccad2026_evaluate.py --evaluate optimizer_template.py --test-id 0   # 单案例
 ../.venv/bin/python iccad2026_evaluate.py --evaluate optimizer_template.py              # 全量(~35min)
-../.venv/bin/python /tmp/opencode/inspect_cases.py                                       # 约束统计
+../.venv/bin/python experiments/inspect_cases.py                                       # 约束统计
 ```
 
 ## 到 10.12 选题答辩的路线
@@ -90,13 +90,13 @@ cd iccad2026contest
 - **Total Score 2.5063，100/100 可行**（V_rel 0.281→0.148；grouping 违反均数 8.6→4.6）；运行时升到 avg 9.1s / max 14s（本地 RuntimeFactor=1，官方 MedianFactor 下需关注）
 - 关键发现：**MIB 有结构性下限**——MIB 组内目标面积差中位数 140%，同 (w,h) 与 ±1% 面积硬约束矛盾 → V_rel≈0.086 不可消（与 GT 自身 90/100 案例软违反一致，对所有参赛者一样）；剩余成本大头已是 quality gap（HPWL 1.14×、area 0.78×，skyline ≈ 2× GT HPWL）
 
-### 分界面 pilot（用户点子：预测块间共享边；/tmp/opencode/interface_pilot.py，1792 训练样本）
+### 分界面 pilot（用户点子：预测块间共享边；experiments/interface_pilot.py，1792 训练样本）
 - 结构确认：平均每块 4.11 个分界面 ≈ mosaic 密铺（~2n 条边，近平面图）
 - 信号检验：随机块对邻接率 4.5%；b2b 连接对仅 8.5%（1.9×，弱）；**权重 top-10% 的边 61.5% 邻接（13.6× 富集，强）**；但全局 weight→adjacency AUC=0.499（随机）
 - 解读：朴素版"权重预测分界面"已死；但结构化版本有据——高权重边是"必邻接"种子，同 cluster 对 38.7% 邻接（8.6× 富集），目标图是稀疏近平面子图 → v3 可走"GNN 预测分界面图 + mosaic 构造 + SA 精修"，直接打 quality gap 主矛盾
 
 ### 速度项实测校准（用户提供官方 beta hidden 每案例中位数 CSV：C_median_runtimes_beta_hidden_update.csv，2026-09-28）
-用官方 compute_cost 对冻结解代入真实 RuntimeFactor 重算（脚本 /tmp/opencode/recompute_runtime.py）：
+用官方 compute_cost 对冻结解代入真实 RuntimeFactor 重算（脚本 experiments/recompute_runtime.py）：
 - **beta 中位数仅 0.6–1.1s/案例**（Q&A 的 ~11s 传言不实）——beta 场上全是亚秒级求解器
 - **v1：本地 3.2591 → 校准 2.2814**（100/100 案例吃到 0.7 封顶加速奖；我们中位 0.16s ≪ 封顶所需 ~0.19s）
 - **v2：本地 2.5063 → 校准 3.6380**（R 中位 4.56 → 1.58× 慢罚，73/100 案例罚超 1.5×）——**速度换质量是净亏损，v1 实际反超 v2**
