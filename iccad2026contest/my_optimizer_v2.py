@@ -15,8 +15,14 @@ Builds on v1 (my_optimizer.py) WITHOUT retraining the model:
          cluster toward the rest (directly attacks grouping components)
      Fixed blocks keep exact (w,h); preplaced blocks are immutable.
 
-Internal objective mirrors the official cost:
-  score = (1 + 0.5*(hpwl/hpwl0 + bbox_area/area0 - 2)) * exp(2*V_rel)
+Internal objective mirrors the official cost (A1):
+  score = (1 + 0.5*(max(0,hpwl_gap) + max(0,area_gap))) * exp(2*V_rel)
+  hpwl_gap is relative to the ML-predicted GT-imitating layout's HPWL
+  (the closest available estimate of the official GT hpwl_baseline, since
+  the harness does not pass GT metrics into solve());
+  area_gap is relative to sum(area_targets) == GT bbox area (partitions).
+  FLOORSET_PROXY=base restores the historical self-referential objective
+  (v1 base as reference, no clamping) for A/B auditing.
   V_rel = (grouping + boundary + mib) / n_soft, with grouping computed as
   Shapely unary_union connected-components - 1 per cluster (mirrored exactly:
   rectangles merge iff they overlap in area or share an edge of positive
@@ -26,6 +32,7 @@ Final result is self-checked with the official check_* functions and falls
 back to the v1 layout if the polish ever regresses feasibility.
 """
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -44,9 +51,54 @@ from iccad2026_evaluate import (  # noqa: E402
     check_overlap,
     check_area_tolerance,
     check_dimension_hard_constraints,
+    evaluate_solution,
 )
 
 EPS = 1e-6
+
+# =========================================================================
+# A1：SA 内部目标模式（环境变量开关，用于 A/B 审计）
+#   "gt"   —— 新目标：镜像官方 cost。gap 相对 GT 参考且 clamp>=0
+#            （area 参考 = 总面积，partition 性质下即 GT bbox area；
+#             hpwl 参考 = ML 预测布局的 HPWL，即 solve 时可得的
+#             最接近 GT 的估计）
+#   "base" —— 旧目标：v1 base 自指参考（历史行为，仅作对照）
+# =========================================================================
+_PROXY_MODE = os.environ.get("FLOORSET_PROXY", "gt")
+
+# =========================================================================
+# grouping 构造层修复开关（默认开启；设 "0" 可整体回退到修复前行为）
+# =========================================================================
+FLOORSET_GROUPING_REPAIR = os.environ.get("FLOORSET_GROUPING_REPAIR", "1")
+
+# =========================================================================
+# cluster 零间隙刚性单元开关（移植自 v3 的 _shelf_unit 机制；默认开启）。
+# "1"   —— 构造层把每个 cluster(成员>=2) 的成员先排成零间隙 shelf 刚体，
+#           整体放入 band/skyline 流程，SA 期间刚体成员禁止被单块 move 拆散；
+# "0"   —— 完全回退到本开关引入前的行为。
+# =========================================================================
+FLOORSET_V2_RIGID_CLUSTER = os.environ.get("FLOORSET_V2_RIGID_CLUSTER", "1")
+# 最终修复阶段用「跨边桥接」版 cluster 连通（构造阶段仍用保守版）；"0" 关闭。
+FLOORSET_V2_BRIDGE_FINAL = os.environ.get("FLOORSET_V2_BRIDGE_FINAL", "0")
+# 全局 ribbon 重排子开关（fresh skyline，可能撑大外框；受 proxy 门约束）。
+# "1"(默认) —— 与局部修复一起作为构造候选；"0" —— 只用保 bbox 的局部修复。
+FLOORSET_V2_EDGE_RIBBON_PACK = os.environ.get("FLOORSET_V2_EDGE_RIBBON_PACK", "1")
+
+# =============================================================================
+# 第三轮：edge-spanning ribbon 构造（P1）+ prediction-first 排序（P2）
+# -----------------------------------------------------------------------------
+# FLOORSET_V2_EDGE_RIBBON:
+# "1"(默认) —— 对 boundary 成员分布在边上的 cluster，构造沿边的零间隙
+#             ribbon（单边→贴边条，相邻双边→L 形转角），boundary 成员钉在
+#             其要求的边上、其余成员零间隙桥接；作为独立构造候选，仅当
+#             proxy cost 不升才采纳。
+# "0"   —— 回退到第一轮 rigid cluster 行为。
+# FLOORSET_V2_PRED_ORDER:
+# "1"(默认) —— 增加一个按模型预测位置排序/定位的 cluster-first 构造候选。
+# "0"   —— 不加该候选。
+# =========================================================================
+FLOORSET_V2_EDGE_RIBBON = os.environ.get("FLOORSET_V2_EDGE_RIBBON", "1")
+FLOORSET_V2_PRED_ORDER = os.environ.get("FLOORSET_V2_PRED_ORDER", "1")
 
 
 # =============================================================================
@@ -113,6 +165,9 @@ def _boundary_viol(x, y, w, h, bcode, bidx):
 
 
 def _mib_viol(w, h, mib_groups):
+    # 计分器 iccad2026_evaluate.py evaluate_solution 用有序对
+    # (round(w,4), round(h,4)) 判 distinct shapes——旋转 90° 算不同形状，
+    # 必须严格镜像（utils.check_mib_const 的 shape-based 判法只用于 checker）。
     v = 0
     for idxs in mib_groups:
         shapes = {(round(float(w[i]), 4), round(float(h[i]), 4)) for i in idxs}
@@ -132,6 +187,19 @@ def _hpwl(cx, cy, bi, bj, bw, pi, pli, pw, ppx, ppy):
 def _bbox_area(x, y, w, h):
     return float((x.max() + w[x.argmax()] - x.min())
                  * (y.max() + h[y.argmax()] - y.min())) if len(x) else 0.0
+
+
+def _has_overlap(x, y, w, h):
+    """True if any pair of rectangles overlaps with positive area."""
+    n = len(x)
+    if n <= 1:
+        return False
+    x1, y1 = x + w, y + h
+    ox = np.minimum(x1[:, None], x1[None, :]) - np.maximum(x[:, None], x[None, :])
+    oy = np.minimum(y1[:, None], y1[None, :]) - np.maximum(y[:, None], y[None, :])
+    ov = (ox > 1e-6) & (oy > 1e-6)
+    np.fill_diagonal(ov, False)
+    return bool(ov.any())
 
 
 # =============================================================================
@@ -215,13 +283,28 @@ class MyOptimizer(FloorplanOptimizer):
         rect = np.stack([x, y, w, h], 1)
         cx, cy = x + w / 2, y + h / 2
         hpwl0 = _hpwl(cx, cy, bi, bj, bw, pi, pli, pw, ppx, ppy)
-        # GT floorplans are partitions, so GT bbox area == sum of block areas;
-        # using total area as the area reference mirrors the official area_gap.
-        # Empirical: using the v1 base bbox as the area reference gives a better
-        # search landscape (validated on held-out training samples) than the
-        # theoretically-cleaner total-area reference.
+        # base 自指参考（旧 "base" 模式用；经验上搜索地形更平缓，
+        # 但与官方 cost 的 GT 参考方向可能相反）
         area0 = max(_bbox_area(x, y, w, h), 1e-6)
         hpwl0 = max(hpwl0, 1e-6)
+        # A1："gt" 模式的 GT 参考。area 用总面积 —— partition 性质下
+        # GT bbox area == sum(area_targets)，可从输入精确重构；
+        # hpwl 用 ML 预测的 GT 模仿布局的 HPWL（harness 不把 GT metrics
+        # 传入 solve()，这是最接近官方 hpwl_baseline 的可得估计）。
+        gt_area = max(float(area.sum()), 1e-6)
+
+        # model-predicted physical targets (imitate GT layout)：提前计算，
+        # 既供 directed moves / 第三起始布局使用，也供 hpwl_ref 使用
+        try:
+            cen, _ = v1.predict(area, con, b2b_np, p2b_np, pins)
+            bx0, by0 = x.min(), y.min()
+            bx1, by1 = (x + w).max(), (y + h).max()
+            pred_x = bx0 + cen[:, 0] * (bx1 - bx0)
+            pred_y = by0 + cen[:, 1] * (by1 - by0)
+        except Exception:
+            pred_x = x + w / 2
+            pred_y = y + h / 2
+        hpwl_ref = max(_hpwl(pred_x, pred_y, bi, bj, bw, pi, pli, pw, ppx, ppy), 1e-6)
 
         def score(xx, yy, ww, hh):
             cxx, cyy = xx + ww / 2, yy + hh / 2
@@ -231,7 +314,14 @@ class MyOptimizer(FloorplanOptimizer):
             v += _boundary_viol(xx, yy, ww, hh, bcode, bidx)
             v += _mib_viol(ww, hh, mib_groups)
             vrel = v / max(n_soft, 1)
-            q = 1.0 + 0.5 * (hp / hpwl0 + ar / area0 - 2.0)
+            if _PROXY_MODE == "gt":
+                # 镜像官方 cost：相对 GT 参考的 gap，且 clamp>=0
+                # （官方对 beat GT 不奖励，见 evaluate_solution）
+                hg = max(0.0, (hp - hpwl_ref) / hpwl_ref)
+                ag = max(0.0, (ar - gt_area) / gt_area)
+                q = 1.0 + 0.5 * (hg + ag)
+            else:
+                q = 1.0 + 0.5 * (hp / hpwl0 + ar / area0 - 2.0)
             return q * math.exp(2.0 * vrel)
 
         def overlaps(i, xx, yy, ww, hh):
@@ -249,17 +339,6 @@ class MyOptimizer(FloorplanOptimizer):
         best_score = cur
         best_state = (x.copy(), y.copy(), w.copy(), h.copy())
         scale = math.sqrt(max(float(area.mean()), 1.0))
-
-        # model-predicted physical targets (imitate GT layout) for directed moves
-        try:
-            cen, _ = v1.predict(area, con, b2b_np, p2b_np, pins)
-            bx0, by0 = x.min(), y.min()
-            bx1, by1 = (x + w).max(), (y + h).max()
-            pred_x = bx0 + cen[:, 0] * (bx1 - bx0)
-            pred_y = by0 + cen[:, 1] * (by1 - by0)
-        except Exception:
-            pred_x = x + w / 2
-            pred_y = y + h / 2
 
         # ---- alternative start: cluster-first macro packing ----
         # (guided lam>0 variants were tested and regressed on held-out
@@ -310,6 +389,85 @@ class MyOptimizer(FloorplanOptimizer):
             best_score = cur
             best_state = (x.copy(), y.copy(), w.copy(), h.copy())
 
+        # ---------------- grouping repair (constructive) ----------------
+        # 在选定的最优起始布局之后、SA 之前，把每个 cluster 重排成边贴边
+        # 连续的一片（保持各自 w,h），并用官方口径的验收门决定是否采纳。
+        try:
+            _px, _py, _ps = x.copy(), y.copy(), cur
+            n_fixed_grp = self._repair_grouping(
+                x, y, w, h, clusters, pre, constraints, area_targets,
+                b2b, p2b, pins_t, tp_t)
+            if n_fixed_grp:
+                cur = score(x, y, w, h)
+                if cur > _ps:          # 构造期修复若让 proxy 变差则整体回退，
+                    x, y = _px, _py     # 避免污染 SA 起始布局
+                    cur = _ps
+                else:
+                    if cur < best_score:
+                        best_score = cur
+                        best_state = (x.copy(), y.copy(), w.copy(), h.copy())
+        except Exception:
+            pass
+
+        # ---------------- edge-ribbon (P1) + rigid-cluster construction ------
+        # P1: boundary cluster 构造成贴边零间隙 ribbon（单边贴边条、相邻双边
+        #     L 形转角），boundary 成员钉在要求的 bbox 边上。
+        # rigid: 第一轮 v3 刚体 shelf。
+        # P2: 按模型预测位置的 cluster-first 排序候选。
+        # 全部作为平行构造候选，仅当 A1 proxy cost（官方 cost 口径的可得
+        # 估计）不升才采纳；采纳后 rigid 标记让 SA 不再拆散刚体。
+        rigid = np.zeros(n, dtype=bool)
+        rigid_active = False
+        cand_layouts = []          # (xa, ya, rmask)
+        if FLOORSET_V2_EDGE_RIBBON == "1" and FLOORSET_V2_EDGE_RIBBON_PACK == "1":
+            try:
+                for (ex, ey, em) in self._edge_ribbon_pack(
+                        x, y, w, h, pre, bcode, clustv, area, pred_x, pred_y):
+                    cand_layouts.append((ex, ey, em))
+            except Exception:
+                pass
+        if FLOORSET_V2_EDGE_RIBBON == "1" and len(clusters):
+            try:
+                lxr, lyr, n_ad = self._edge_ribbon_local(
+                    x, y, w, h, pre, bcode, clustv, area, pred_x, pred_y)
+                if n_ad:
+                    cand_layouts.append((lxr, lyr, np.zeros(n, bool)))
+            except Exception:
+                pass
+        if FLOORSET_V2_RIGID_CLUSTER == "1" and len(clusters):
+            try:
+                rx, ry, rmask = self._rigid_cluster_pack(
+                    x, y, w, h, pre, bcode, clustv, area, pred_x, pred_y)
+                if rx is not None:
+                    cand_layouts.append((rx, ry, rmask))
+            except Exception:
+                pass
+        if FLOORSET_V2_PRED_ORDER == "1" and len(clusters):
+            try:
+                cfp = self._pack_cluster_first(
+                    x, y, w, h, pre, bcode, clustv, area, lam=0.0,
+                    tgt=(pred_x - w / 2.0, pred_y - h / 2.0))
+                if cfp is not None:
+                    cand_layouts.append((cfp[0], cfp[1], np.zeros(n, bool)))
+            except Exception:
+                pass
+        for (ca, cb, cm) in cand_layouts:
+            cand_l = [(float(ca[i]), float(cb[i]), float(w[i]), float(h[i]))
+                      for i in range(n)]
+            if not self._feasible(cand_l, area, con, tp, fixed, pre):
+                continue
+            if _has_overlap(ca, cb, w, h):
+                continue
+            sc = score(ca, cb, w, h)
+            if sc <= cur:
+                x, y = ca.copy(), cb.copy()
+                cur = sc
+                if sc < best_score:
+                    best_score = sc
+                    best_state = (x.copy(), y.copy(), w.copy(), h.copy())
+                rigid = cm.copy()
+                rigid_active = bool(cm.any())
+
         # ---------------- SA ----------------
         t_end = time.time() + min(18.0, 3.0 + 0.08 * n)
         rng = np.random.default_rng(0)
@@ -325,9 +483,11 @@ class MyOptimizer(FloorplanOptimizer):
             kind = rng.integers(0, 100)
             revert = None
 
-            if kind < 55:  # directional shift
+            if kind < 45:  # directional shift
+                if rigid[i]:  # 刚体成员不被单块 move 拆散
+                    continue
                 tx, ty, wtot = 0.0, 0.0, 0.0
-                if nbrs[i] and kind < 40:
+                if nbrs[i] and kind < 33:
                     for (j, ww) in nbrs[i]:
                         tx += ww * (x[j] + w[j] / 2)
                         ty += ww * (y[j] + h[j] / 2)
@@ -361,7 +521,9 @@ class MyOptimizer(FloorplanOptimizer):
                 x[i], y[i] = nx, ny
                 revert = ("xy", i, ox, oy)
 
-            elif kind < 62:  # rotate
+            elif kind < 52:  # rotate
+                if rigid[i]:  # 刚体成员形状在成体时锁定
+                    continue
                 if w[i] < 1e-9:
                     continue
                 nw, nh = h[i], w[i]
@@ -371,7 +533,9 @@ class MyOptimizer(FloorplanOptimizer):
                 w[i], h[i] = nw, nh
                 revert = ("wh", i, ow, oh)
 
-            elif kind < 76:  # aspect nudge (area preserved)
+            elif kind < 66:  # aspect nudge (area preserved)
+                if rigid[i]:  # 刚体成员形状在成体时锁定
+                    continue
                 f = math.exp(float(rng.normal(0, 0.12)))
                 nw, nh = w[i] * f, h[i] / f
                 if overlaps(i, x[i], y[i], nw, nh):
@@ -380,9 +544,9 @@ class MyOptimizer(FloorplanOptimizer):
                 w[i], h[i] = nw, nh
                 revert = ("wh", i, ow, oh)
 
-            elif kind < 88:  # swap positions of two soft blocks
+            elif kind < 78:  # swap positions of two soft blocks
                 j = int(soft_ids[rng.integers(len(soft_ids))])
-                if j == i:
+                if j == i or rigid[i] or rigid[j]:
                     continue
                 xi, yi = x[i], y[i]
                 # move i to j's spot and j to i's spot, ignoring each other
@@ -406,7 +570,7 @@ class MyOptimizer(FloorplanOptimizer):
                     continue
                 revert = ("swap", i, j, xi, yi, xi2, yi2)
 
-            else:  # cluster component translate
+            else:  # cluster (component) rigid translate
                 tgt = None
                 for gi in clusters:
                     if i in gi:
@@ -414,24 +578,42 @@ class MyOptimizer(FloorplanOptimizer):
                         break
                 if tgt is None or len(tgt) < 2:
                     continue
-                comps = self._comp_groups(np.stack([x, y, w, h], 1)[tgt])
-                if len(comps) <= 1:
+                if rigid_active and any(pre[m] for m in tgt):
+                    # 含 preplaced 成员的 cluster 整体平移会移动 pre（违反硬
+                    # 约束），故刚体模式下跳过；由构造层贴合 + 末尾 repair 兜底
                     continue
+                comps = self._comp_groups(np.stack([x, y, w, h], 1)[tgt])
                 comp = comps[int(rng.integers(len(comps)))]
                 moved = [int(tgt[c]) for c in comp]
-                tx = (x[tgt] + w[tgt] / 2).mean()
-                ty = (y[tgt] + h[tgt] / 2).mean()
-                cxx = (x[moved] + w[moved] / 2).mean()
-                cyy = (y[moved] + h[moved] / 2).mean()
-                dx, dy = tx - cxx, ty - cyy
-                dist = math.hypot(dx, dy)
-                if dist < 1e-9:
-                    continue
-                step = min(float(rng.uniform(0.15, 0.9)) * scale, dist)
-                ddx, ddy = dx / dist * step, dy / dist * step
+                if len(comps) > 1:
+                    # move one disconnected component toward the rest of the
+                    # cluster (directly attacks grouping connectivity)
+                    tx = (x[tgt] + w[tgt] / 2).mean()
+                    ty = (y[tgt] + h[tgt] / 2).mean()
+                    cxx = (x[moved] + w[moved] / 2).mean()
+                    cyy = (y[moved] + h[moved] / 2).mean()
+                    dx, dy = tx - cxx, ty - cyy
+                    dist = math.hypot(dx, dy)
+                    if dist < 1e-9:
+                        continue
+                    step = min(float(rng.uniform(0.15, 0.9)) * scale, dist)
+                    ddx, ddy = dx / dist * step, dy / dist * step
+                else:
+                    # already edge-connected: rigidly jiggle the whole cluster
+                    # (keeps internal edge contact intact by construction)
+                    ang = float(rng.uniform(0.0, 2.0 * math.pi))
+                    step = float(rng.uniform(0.05, 0.35)) * scale
+                    ddx, ddy = math.cos(ang) * step, math.sin(ang) * step
+                moved_set = set(moved)
                 ok = True
                 for j in moved:
-                    if overlaps(j, x[j] + ddx, y[j] + ddy, w[j], h[j]):
+                    nx, ny = x[j] + ddx, y[j] + ddy
+                    ox = np.minimum(nx + w[j], x + w) - np.maximum(nx, x)
+                    oy = np.minimum(ny + h[j], y + h) - np.maximum(ny, y)
+                    ov = (ox > 1e-6) & (oy > 1e-6)
+                    for mm in moved_set:
+                        ov[mm] = False
+                    if ov.any():
                         ok = False
                         break
                 if not ok:
@@ -453,6 +635,45 @@ class MyOptimizer(FloorplanOptimizer):
                     self._revert(revert, x, y, w, h)
 
         bx, by, bw_, bh = best_state
+        # ---- final constructive grouping repair on the chosen layout ----
+        # SA 的随机 move 可能把起始布局里的组内贴合重新拆散；这里对最终
+        # best_state 再做一次受约束的组内修复，仅当内部 proxy 不劣化时采纳
+        # （_repair_grouping 内部还要求 grouping 严格下降且 boundary/mib 不升）。
+        if FLOORSET_GROUPING_REPAIR == "1" and len(clusters):
+            try:
+                rx, ry, rw, rh = bx.copy(), by.copy(), bw_.copy(), bh.copy()
+                if self._repair_grouping(rx, ry, rw, rh, clusters, pre,
+                                         constraints, area_targets,
+                                         b2b, p2b, pins_t, tp_t,
+                                         bridge=(FLOORSET_V2_BRIDGE_FINAL == "1")):
+                    if score(rx, ry, rw, rh) <= score(bx, by, bw_, bh):
+                        bx, by, bw_, bh = rx, ry, rw, rh
+            except Exception:
+                pass
+        # ---- local edge-ribbon repair (P1, bbox-preserving) ----
+        # 就地重排 boundary cluster 为贴边 ribbon：仅移动该 cluster 成员、
+        # 保持当前 bbox 不变（ag/hpwl 基本不动），只降低 grouping；故用
+        # _feasible + A1 proxy cost 不升作为采纳门。
+        if FLOORSET_V2_EDGE_RIBBON == "1" and len(clusters):
+            try:
+                _gp = score(bx, by, bw_, bh)
+                for _ in range(2):
+                    lx, ly, nadopt = self._edge_ribbon_local(
+                        bx, by, bw_, bh, pre, bcode, clustv, area,
+                        pred_x, pred_y)
+                    if not nadopt:
+                        break
+                    lcand = [(float(lx[i]), float(ly[i]),
+                              float(bw_[i]), float(bh[i])) for i in range(n)]
+                    if not self._feasible(lcand, area, con, tp, fixed, pre):
+                        break
+                    if score(lx, ly, bw_, bh) <= _gp:
+                        bx, by = lx, ly
+                        _gp = score(bx, by, bw_, bh)
+                    else:
+                        break
+            except Exception:
+                pass
         # ---- final official self-check; fall back to v1 if anything fails ----
         cand = [(float(bx[i]), float(by[i]), float(bw_[i]), float(bh[i])) for i in range(n)]
         if not self._feasible(cand, area, con, tp, fixed, pre):
@@ -605,13 +826,16 @@ class MyOptimizer(FloorplanOptimizer):
         return res
 
     def _pack_cluster_first(self, x0, y0, w, h, pre, bcode, clustv, area,
-                            lam=0.0):
+                            lam=0.0, tgt=None):
         """Pack clusters as connected macro-units, then skyline-place units.
 
         Returns (x, y) arrays for all blocks (boundary blocks via bands) or
-        None.  Only positions change; w/h are untouched.
+        None.  Only positions change; w/h are untouched.  tgt=(tx,ty) 时用模型
+        预测位置作为单元落点/排序（P2 prediction-first）。
         """
         n = len(w)
+        gx0 = tgt[0] if tgt is not None else x0
+        gy0 = tgt[1] if tgt is not None else y0
         placed = {i: (x0[i], y0[i]) for i in range(n) if pre[i]}
         assigned = set(placed.keys())
         units = []
@@ -621,19 +845,19 @@ class MyOptimizer(FloorplanOptimizer):
             if len(mem) >= 2:
                 _, offs, Wm, Hm = self._macro_pack(mem, w, h, area)
                 units.append({"mem": mem, "offs": offs, "W": Wm, "H": Hm,
-                              "tx": float(np.mean([x0[i] + w[i] / 2 for i in mem])),
-                              "ty": float(np.mean([y0[i] + h[i] / 2 for i in mem]))})
+                              "tx": float(np.mean([gx0[i] + w[i] / 2 for i in mem])),
+                              "ty": float(np.mean([gy0[i] + h[i] / 2 for i in mem]))})
                 assigned.update(mem)
             elif len(mem) == 1:
                 i = mem[0]
                 units.append({"mem": [i], "offs": None, "W": w[i], "H": h[i],
-                              "tx": x0[i] + w[i] / 2, "ty": y0[i] + h[i] / 2})
+                              "tx": gx0[i] + w[i] / 2, "ty": gy0[i] + h[i] / 2})
                 assigned.add(i)
         for i in range(n):
             if pre[i] or bcode[i] != 0 or i in assigned:
                 continue
             units.append({"mem": [i], "offs": None, "W": w[i], "H": h[i],
-                          "tx": x0[i] + w[i] / 2, "ty": y0[i] + h[i] / 2})
+                          "tx": gx0[i] + w[i] / 2, "ty": gy0[i] + h[i] / 2})
         if not units:
             return None
         U = len(units)
@@ -686,6 +910,565 @@ class MyOptimizer(FloorplanOptimizer):
         if best is None:
             return None
         return best[1], best[2]
+
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _shelf_unit(mem, w, h, pred_x, pred_y):
+        """Shelf-pack cluster members edge-to-edge from (0,0) with zero gap.
+
+        每行从 x=0 开始、行间上下相接 —— 并集按构造即单一连通分量
+        （grouping violation 0）。列宽按候选比例扫描，最小化刚体 bbox
+        面积，并以模型预测的 cluster 长宽比作 tie-break。
+        返回 (offs, W, H)，offs[i] = (dx, dy)。
+        """
+        total = float(sum(w[i] * h[i] for i in mem))
+        ex = float(pred_x[mem].max() - pred_x[mem].min())
+        ey = float(pred_y[mem].max() - pred_y[mem].min())
+        ar = 1.0
+        if ex > 1e-9:
+            ar = max(0.15, min(6.0, ey / ex))
+        best = None
+        wmax = max(w[i] for i in mem)
+        for c in (0.7, 0.85, 1.0, 1.15, 1.4, 1.7):
+            Wt = max(math.sqrt(max(total, 1e-9)) * c, wmax)
+            order = sorted(mem, key=lambda i: -h[i])
+            xc = yc = rh = best_w = 0.0
+            offs = {}
+            for i in order:
+                if xc > 1e-9 and xc + w[i] > Wt + 1e-9:
+                    best_w = max(best_w, xc)
+                    yc += rh
+                    xc = 0.0
+                    rh = 0.0
+                offs[i] = (xc, yc)
+                xc += w[i]
+                rh = max(rh, h[i])
+            best_w = max(best_w, xc)
+            yc += rh
+            W, H = best_w, yc
+            s = W * H + 0.05 * abs((H / max(W, 1e-9)) - ar) * W * H
+            if best is None or s < best[0]:
+                best = (s, offs, W, H)
+        _, offs, W, H = best
+        return offs, W, H
+
+    def _rigid_cluster_pack(self, x0, y0, w, h, pre, bcode, clustv, area,
+                            pred_x, pred_y):
+        """Construct a layout whose clusters are zero-gap shelf rigid units.
+
+        - cluster(成员>=2) 的所有非 preplaced 成员（含 boundary 成员）排成
+          shelf 刚体，作为 macro unit 参与 width-constrained skyline 放置，
+          目标位置为模型预测的 cluster 质心；
+        - 含 preplaced 成员的 cluster：pre 成员留在原位，刚体其余部分用
+          现有 _attach_comp 以其为锚贴合（保持 boundary 边缘与 bbox）；
+        - 其余是非 cluster 的单块，boundary 块由 _bands_c 贴边。
+        返回 (x, y, rigid_mask) 或 (None, None, None)。w/h 不变。
+        """
+        n = len(w)
+        bc = np.array([int(bcode[i]) for i in range(n)])
+        placed = {i: (float(x0[i]), float(y0[i])) for i in range(n) if pre[i]}
+        assigned = set(placed.keys())
+        units = []
+        cl_mem = {}
+        cl_unit = {}
+        for g in np.unique(clustv[clustv > 0]):
+            gm = np.where(clustv == g)[0]
+            cl_mem[int(g)] = [int(i) for i in gm]
+            mem = [int(i) for i in gm if not pre[i] and bcode[i] == 0]
+            if len(mem) >= 2:
+                offs, Wm, Hm = self._shelf_unit(mem, w, h, pred_x, pred_y)
+                u = dict(mem=mem, offs=offs, W=Wm, H=Hm,
+                         tx=float(pred_x[mem].mean()),
+                         ty=float(pred_y[mem].mean()), g=int(g))
+                units.append(u)
+                assigned.update(mem)
+            elif len(mem) == 1:
+                i = mem[0]
+                u = dict(mem=[i], offs=None, W=w[i], H=h[i],
+                         tx=float(pred_x[i]), ty=float(pred_y[i]), g=int(g))
+                units.append(u)
+                assigned.add(i)
+            cl_unit[int(g)] = mem if len(mem) >= 2 else []
+        for i in range(n):
+            if pre[i] or clustv[i] > 0 or bcode[i] != 0 or i in assigned:
+                continue
+            units.append(dict(mem=[i], offs=None, W=w[i], H=h[i],
+                              tx=float(pred_x[i]), ty=float(pred_y[i]), g=-1))
+        if not units:
+            return None, None, None
+        U = len(units)
+        uw = np.array([u["W"] for u in units])
+        uh = np.array([u["H"] for u in units])
+        ux = np.array([u["tx"] for u in units])
+        uy = np.array([u["ty"] for u in units])
+        order = sorted(range(U), key=lambda k: (uy[k], ux[k]))
+        pre_rects = [(x0[i], y0[i], w[i], h[i]) for i in range(n) if pre[i]]
+        est = math.sqrt(max(float(area.sum()), 1e-6))
+        maxu = float(max(uw.max(), uh.max(), 1e-6))
+        best = None
+        for c in (0.8, 0.95, 1.1, 1.3, 1.6, 2.0):
+            W = max(est * c, maxu)
+            res = self._bl_place_guided(order, uw, uh, pre_rects, ux, uy, W, 0.3)
+            xs = {}
+            ys = {}
+            for k, u in enumerate(units):
+                ox, oy = float(res[k][0]), float(res[k][1])
+                if u["offs"] is None:
+                    i = u["mem"][0]
+                    xs[i] = ox
+                    ys[i] = oy
+                else:
+                    for i in u["mem"]:
+                        dx, dy = u["offs"][i]
+                        xs[i] = ox + dx
+                        ys[i] = oy + dy
+            core = set(xs.keys()) | set(placed.keys())
+            prei = [i for i in range(n) if pre[i]]
+            cx0 = min(list(xs.values()) + [x0[i] for i in prei])
+            cy0 = min(list(ys.values()) + [y0[i] for i in prei])
+            cx1 = max([xs[i] + w[i] for i in xs] + [x0[i] + w[i] for i in prei])
+            cy1 = max([ys[i] + h[i] for i in ys] + [y0[i] + h[i] for i in prei])
+            band = self._bands_c(n, w, h, bcode, core, cx0, cy0, cx1, cy1, clustv)
+            for i, r in band.items():
+                xs[i] = r[0]
+                ys[i] = r[1]
+            for i, (px, py) in placed.items():
+                xs[i] = px
+                ys[i] = py
+            if len(xs) < n:
+                continue
+            xa = np.array([xs[i] for i in range(n)])
+            ya = np.array([ys[i] for i in range(n)])
+            # 仅接受无重叠候选（_bands_c 不保证不重叠；有重叠的候选会被
+            # 上层 _feasible 直接否掉，这里提前过滤以留下可用候选）
+            if _has_overlap(xa, ya, w, h):
+                continue
+            rigid = np.zeros(n, dtype=bool)
+            bbox = (float(xa.min()), float(ya.min()),
+                    float((xa + w).max()), float((ya + h).max()))
+            for g, gm in cl_mem.items():
+                # 把该 cluster 的各连通分量相互贴合：pre 成员优先作锚，
+                # 其次 boundary 成员（须留在 bbox 边上），刚体 unit 作被移动
+                # 分量。成功后整组标记 rigid，SA 不再拆散。
+                for _ in range(len(gm)):
+                    comps = self._comp_groups(
+                        np.stack([xa, ya, w, h], 1)[gm])
+                    if len(comps) <= 1:
+                        break
+
+                    def _seed_key(c):
+                        idxs = [gm[k] for k in comps[c]]
+                        return (sum(1 for i in idxs if pre[i]) > 0,
+                                sum(1 for i in idxs if bcode[i] != 0) > 0,
+                                len(idxs))
+
+                    seed_k = max(range(len(comps)), key=_seed_key)
+                    union = [gm[k] for k in comps[seed_k]]
+                    progressed = False
+                    for k in sorted(range(len(comps)),
+                                    key=lambda c: -len(comps[c])):
+                        if k == seed_k:
+                            continue
+                        cg = [gm[j] for j in comps[k]]
+                        if any(pre[i] for i in cg):
+                            continue
+                        if self._attach_comp(cg, union, xa, ya, w, h, bbox, bc):
+                            union += cg
+                            progressed = True
+                    if not progressed:
+                        break
+                if _components(np.stack([xa, ya, w, h], 1)[gm]) == 1:
+                    rigid[gm] = True
+                else:
+                    # 整组未连通：至少把已经零间隙成体的 shelf unit 标记为
+                    # 刚体，SA 就不会再拆散它（组内已连通部分得以保持）。
+                    um = cl_unit.get(g, [])
+                    if len(um) >= 2 and \
+                            _components(np.stack([xa, ya, w, h], 1)[um]) == 1:
+                        rigid[um] = True
+            bb = float((xa + w).max() - xa.min()) * float((ya + h).max() - ya.min())
+            if best is None or bb < best[0]:
+                best = (bb, xa.copy(), ya.copy(), rigid.copy())
+        if best is None:
+            return None, None, None
+        return best[1], best[2], best[3]
+
+    # ==================================================================
+    # 第三轮：edge-spanning ribbon（P1）
+    # ==================================================================
+    @staticmethod
+    def _boundary_shelf(mem, bc, w, h, total, vflag, hflag):
+        """零间隙 shelf：带 vflag 的成员排在本地 x=0（行首），带 hflag 的
+        成员排在 hflag 对应的边行。返回 (offs, UW, UH)，offs[i]=(lx, ly)
+        为本地上左原点、y 向上的偏移。并集按构造连通。
+        """
+        vmem = [i for i in mem if (int(bc[i]) & vflag)] if vflag else []
+        hmem = [i for i in mem if (int(bc[i]) & hflag)] if hflag else []
+        vs = set(vmem)
+        hs = set(hmem)
+        corner = [i for i in mem if i in vs and i in hs]
+        # hflag 行：角点优先，其余按高降序
+        row0 = []
+        if corner:
+            c0 = min(corner, key=lambda i: -h[i])
+            row0.append(c0)
+        for i in sorted([i for i in hmem if i not in row0], key=lambda i: -h[i]):
+            row0.append(i)
+        placed = set(row0)
+        rest = [i for i in mem if i not in placed]
+        wmax = max((w[i] for i in mem), default=1e-6)
+        Wt = max(math.sqrt(max(total, 1e-9)), wmax)
+        vrest = [i for i in rest if i in vs]
+        orest = [i for i in rest if i not in vs]
+        rows = []
+        if row0:
+            rows.append(row0)
+        orest = list(orest)
+        for i in vrest:                       # 每个 vflag 成员起一行（x=0）
+            row = [i]
+            wsum = w[i]
+            while orest and wsum + w[orest[0]] <= Wt:
+                j = orest.pop(0)
+                row.append(j)
+                wsum += w[j]
+            rows.append(row)
+        cur = []
+        wsum = 0.0
+        for j in orest:
+            if cur and wsum + w[j] > Wt:
+                rows.append(cur)
+                cur = []
+                wsum = 0.0
+            cur.append(j)
+            wsum += w[j]
+        if cur:
+            rows.append(cur)
+        if not rows:
+            rows = [[i] for i in mem]
+        hmem_set = set(hmem)
+        if hflag == 8:                        # B：hflag 行落在底部
+            vorder = rows
+        else:                                 # T / 无：hflag 行落在顶部
+            vorder = list(reversed(rows))
+        offs = {}
+        UW = 0.0
+        y = 0.0
+        for row in vorder:
+            rowH = max(h[i] for i in row)
+            is_hrow = any(i in hmem_set for i in row)
+            x = 0.0
+            for i in row:
+                if is_hrow and hflag == 4:    # T 行顶部对齐
+                    ly = y + (rowH - h[i])
+                else:                         # 其余底部对齐
+                    ly = y
+                offs[i] = (x, ly)
+                x += w[i]
+            UW = max(UW, x)
+            y += rowH
+        UH = y
+        return offs, float(UW), float(UH)
+
+    def _edge_unit(self, mem, bc, w, h, area):
+        """为 boundary cluster 构造沿边 ribbon，返回
+        (offs, UW, UH, sides, vside, hside)；无法（对边/三边）返回 None。
+        local: vside 成员在 lx=0、hside 成员在对应的边行。
+        """
+        sides = set()
+        for i in mem:
+            b = int(bc[i])
+            if b & 1:
+                sides.add('L')
+            if b & 2:
+                sides.add('R')
+            if b & 4:
+                sides.add('T')
+            if b & 8:
+                sides.add('B')
+        if not sides:
+            return None
+        if ('L' in sides and 'R' in sides) or ('T' in sides and 'B' in sides):
+            return None                       # 对边：退回 rigid/attach 路径
+        vside = 'L' if 'L' in sides else ('R' if 'R' in sides else None)
+        hside = 'T' if 'T' in sides else ('B' if 'B' in sides else None)
+        vflag = 1 if vside == 'L' else (2 if vside == 'R' else 0)
+        hflag = 4 if hside == 'T' else (8 if hside == 'B' else 0)
+        total = float(sum(w[i] * h[i] for i in mem))
+        offs, UW, UH = self._boundary_shelf(mem, bc, w, h, total, vflag, hflag)
+        return offs, UW, UH, sides, vside, hside
+
+    @staticmethod
+    def _rects_overlap(x, y, ww, hh, occ):
+        for (px, py, pw, ph) in occ:
+            if (x < px + pw - 1e-9 and x + ww > px + 1e-9 and
+                    y < py + ph - 1e-9 and y + hh > py + 1e-9):
+                return True
+        return False
+
+    def _place_ribbon(self, UW, UH, vside, hside, W, H, occ):
+        """确定 ribbon 整体左下角 (ox, oy)。vside/hside 对应轴固定到外框，
+        自由轴扫描避让 occ；固定轴冲突时退化为单轴锚定。"""
+        fx = 0.0 if vside == 'L' else (W - UW if vside == 'R' else None)
+        fy = (H - UH) if hside == 'T' else (0.0 if hside == 'B' else None)
+        if fx is None and fy is None:
+            return None
+
+        def ok(a, b):
+            if a < -1e-9 or b < -1e-9:
+                return False
+            if a + UW > W + 1e-6 or b + UH > H + 1e-6:
+                return False
+            return not self._rects_overlap(a, b, UW, UH, occ)
+
+        xs = ([max(0.0, min(W - UW, t))
+               for t in np.linspace(0.0, max(0.0, W - UW), 48)]
+              if fx is None else [fx])
+        ys = ([max(0.0, min(H - UH, t))
+               for t in np.linspace(0.0, max(0.0, H - UH), 64)]
+              if fy is None else [fy])
+        if fx is not None and fy is not None:
+            if ok(fx, fy):
+                return fx, fy
+            # 锚点冲突：退化为单轴锚定（另一轴扫描）
+            for yy in [max(0.0, min(H - UH, t))
+                       for t in np.linspace(0.0, max(0.0, H - UH), 64)]:
+                if ok(fx, yy):
+                    return fx, yy
+            for xx in [max(0.0, min(W - UW, t))
+                       for t in np.linspace(0.0, max(0.0, W - UW), 48)]:
+                if ok(xx, fy):
+                    return xx, fy
+            return None
+        for yy in ys:
+            for xx in xs:
+                if ok(xx, yy):
+                    return xx, yy
+        return None
+
+    def _edge_ribbon_pack(self, x0, y0, w, h, pre, bcode, clustv, area,
+                          pred_x, pred_y):
+        """P1：把 boundary cluster 构造成贴边 ribbon，整体放进一个规划外框，
+        boundary 成员钉在要求的 bbox 边上；返回候选列表 [(x, y, rigid), ...]。
+        """
+        n = len(w)
+        bc = np.asarray(bcode, dtype=int)
+        baseW = max(float((x0 + w).max() - x0.min()), 1e-6)
+        baseH = max(float((y0 + h).max() - y0.min()), 1e-6)
+        prei = [i for i in range(n) if pre[i]]
+        clset = {}
+        for g in np.unique(clustv[clustv > 0]):
+            clset[int(g)] = [int(i) for i in np.where(clustv == g)[0]]
+        groups = []          # (mem, sides, offs, UW, UH, vside, hside)
+        handled = set(prei)
+        for g, mem in clset.items():
+            if any(pre[i] for i in mem):
+                # 含 preplaced 成员的 cluster：pre 成员留在原位，其余
+                # boundary 成员各自贴边（grouping 交回 rigid/attach 兜底）
+                for i in mem:
+                    if pre[i] or bc[i] == 0:
+                        continue
+                    u = self._edge_unit([i], bc, w, h, area)
+                    if u is None:
+                        continue
+                    offs, UW, UH, sides, vside, hside = u
+                    groups.append(([i], sides, offs, UW, UH, vside, hside))
+                    handled.add(i)
+                continue
+            mem2 = [i for i in mem if bc[i] != 0]
+            if not mem2:
+                continue
+            u = self._edge_unit(mem, bc, w, h, area)
+            if u is None:
+                continue
+            offs, UW, UH, sides, vside, hside = u
+            groups.append((list(mem), sides, offs, UW, UH, vside, hside))
+            handled.update(mem)
+        for i in range(n):
+            if pre[i] or clustv[i] > 0 or bc[i] == 0:
+                continue
+            u = self._edge_unit([i], bc, w, h, area)
+            if u is None:
+                continue
+            offs, UW, UH, sides, vside, hside = u
+            groups.append(([i], sides, offs, UW, UH, vside, hside))
+            handled.add(i)
+
+        # 核心：非 boundary cluster 作为紧凑 shelf 单元 + 其余单块
+        done = set(handled) | set(prei)
+        core = []
+        for g, mem in clset.items():
+            mm = [i for i in mem if not pre[i] and i not in done]
+            if len(mm) >= 2:
+                offs, Wm, Hm = self._shelf_unit(mm, w, h, pred_x, pred_y)
+                core.append({"mem": mm, "offs": offs, "W": Wm, "H": Hm})
+            else:
+                for i in mm:
+                    core.append({"mem": [i], "offs": None,
+                                 "W": float(w[i]), "H": float(h[i])})
+        for i in range(n):
+            if pre[i] or i in done:
+                continue
+            core.append({"mem": [i], "offs": None,
+                         "W": float(w[i]), "H": float(h[i])})
+
+        est = math.sqrt(max(float(area.sum()), 1e-6))
+        maxRUW = max([g[3] for g in groups] + [1e-6])
+        maxRUH = max([g[4] for g in groups] + [1e-6])
+        maxcu = max([max(u["W"], u["H"]) for u in core] + [1e-6])
+        cands = []
+        for (cw, ch) in ((1.0, 1.0), (1.15, 1.0), (1.0, 1.15), (1.2, 1.2),
+                         (1.35, 1.15), (1.15, 1.35)):
+            W = max(baseW * cw, maxRUW, maxcu, est * 1.05)
+            H = max(baseH * ch, maxRUH, maxcu, est * 1.05)
+            X = np.full(n, np.nan)
+            Y = np.full(n, np.nan)
+            occ = []
+            ok = True
+            for i in prei:
+                X[i], Y[i] = float(x0[i]), float(y0[i])
+                occ.append((float(x0[i]), float(y0[i]), float(w[i]), float(h[i])))
+            for (mem, sides, offs, UW, UH, vside, hside) in groups:
+                pl = self._place_ribbon(UW, UH, vside, hside, W, H, occ)
+                if pl is None:
+                    ok = False
+                    break
+                ox, oy = pl
+                for i in mem:
+                    lx0, ly0 = offs[i]
+                    lx = (UW - lx0 - w[i]) if vside == 'R' else lx0
+                    X[i] = ox + lx
+                    Y[i] = oy + ly0
+                    occ.append((float(X[i]), float(Y[i]), float(w[i]), float(h[i])))
+            if not ok:
+                continue
+            if core:
+                U = len(core)
+                uw = np.array([u["W"] for u in core])
+                uh = np.array([u["H"] for u in core])
+                ux = np.array([float(np.mean([pred_x[i] for i in u["mem"]]))
+                               for u in core])
+                uy = np.array([float(np.mean([pred_y[i] for i in u["mem"]]))
+                               for u in core])
+                order = sorted(range(U), key=lambda k: (uy[k], ux[k]))
+                res = self._bl_place_guided(order, uw, uh, list(occ),
+                                            ux, uy, W, 0.3)
+                for k, u in enumerate(core):
+                    ox, oy = res[k][0], res[k][1]
+                    if u["offs"] is None:
+                        X[u["mem"][0]] = ox
+                        Y[u["mem"][0]] = oy
+                    else:
+                        for i in u["mem"]:
+                            dx, dy = u["offs"][i]
+                            X[i] = ox + dx
+                            Y[i] = oy + dy
+            if np.isnan(X).any():
+                continue
+            if float((Y + h).max()) > H + 1e-6:
+                continue                      # 顶/右边锚点会被破坏
+            if _has_overlap(X, Y, w, h):
+                continue
+            rm = np.zeros(n, dtype=bool)
+            for (mem, sides, offs, UW, UH, vside, hside) in groups:
+                if len(mem) >= 2:
+                    rm[mem] = True
+            for u in core:
+                if len(u["mem"]) >= 2:
+                    rm[u["mem"]] = True
+            cands.append((X.copy(), Y.copy(), rm.copy()))
+        return cands
+
+    def _edge_ribbon_local(self, x, y, w, h, pre, bcode, clustv, area,
+                           pred_x, pred_y):
+        """P1（局部版）：保持现有布局不动，只把 boundary cluster 的成员
+        就地重排成贴边 ribbon —— boundary 成员钉在**当前** bbox 边上、其余
+        成员零间隙桥接。仅当新排列不与 cluster 外任何块重叠、且不改变 bbox
+        时提交该 cluster（保 hpwl/area 与 boundary）。返回 (x, y, n_adopt)。
+        """
+        n = len(w)
+        bc = np.asarray(bcode, dtype=int)
+        xs = np.asarray(x, dtype=float).copy()
+        ys = np.asarray(y, dtype=float).copy()
+        adopted = 0
+        clset = {}
+        for g in np.unique(clustv[clustv > 0]):
+            clset[int(g)] = [int(i) for i in np.where(clustv == g)[0]]
+
+        def bbox():
+            return (float(xs.min()), float((xs + w).max()),
+                    float(ys.min()), float((ys + h).max()))
+
+        for g, mem in clset.items():
+            if any(pre[i] for i in mem):
+                continue
+            if not any(bc[i] != 0 for i in mem):
+                continue
+            u = self._edge_unit(mem, bc, w, h, area)
+            if u is None:
+                continue
+            offs, UW, UH, sides, vside, hside = u
+            X0, X1, Y0, Y1 = bbox()
+            fw, fh = X1 - X0, Y1 - Y0
+            if UW > fw + 1e-6 or UH > fh + 1e-6:
+                continue
+            others = [(float(xs[j]), float(ys[j]), float(w[j]), float(h[j]))
+                      for j in range(n) if j not in mem]
+
+            def place(ox, oy):
+                pos = {}
+                for i in mem:
+                    lx0, ly0 = offs[i]
+                    lx = (UW - lx0 - w[i]) if vside == 'R' else lx0
+                    gx = ox + lx
+                    gy = oy + ly0
+                    pos[i] = (gx, gy)
+                for i in mem:
+                    gx, gy = pos[i]
+                    if gx < X0 - 1e-9 or gx + w[i] > X1 + 1e-9:
+                        return None
+                    if gy < Y0 - 1e-9 or gy + h[i] > Y1 + 1e-9:
+                        return None
+                # boundary 成员必须正好落在当前 bbox 边上
+                for i in mem:
+                    c = bc[i]
+                    gx, gy = pos[i]
+                    if (c & 1) and abs(gx - X0) > 1e-6:
+                        return None
+                    if (c & 2) and abs(gx + w[i] - X1) > 1e-6:
+                        return None
+                    if (c & 8) and abs(gy - Y0) > 1e-6:
+                        return None
+                    if (c & 4) and abs(gy + h[i] - Y1) > 1e-6:
+                        return None
+                for i in mem:
+                    if self._rects_overlap(pos[i][0], pos[i][1], w[i], h[i],
+                                           others):
+                        return None
+                return pos
+
+            # 锚定：固定轴贴外框，自由轴就近预测质心扫描
+            ox0 = X0 if vside == 'L' else (X1 - UW if vside == 'R' else None)
+            oy0 = (Y1 - UH) if hside == 'T' else (Y0 if hside == 'B' else None)
+            cand_ox = ([ox0] if ox0 is not None else
+                       [max(X0, min(X1 - UW, float(pred_x[mem].mean()) - UW / 2.0)),
+                        X0, X1 - UW])
+            cand_oy = ([oy0] if oy0 is not None else
+                       [max(Y0, min(Y1 - UH, float(pred_y[mem].mean()) - UH / 2.0)),
+                        Y0, Y1 - UH])
+            done = False
+            for oy in cand_oy:
+                for ox in cand_ox:
+                    pos = place(ox, oy)
+                    if pos is None:
+                        continue
+                    for i in mem:
+                        xs[i], ys[i] = pos[i]
+                    adopted += 1
+                    done = True
+                    break
+                if done:
+                    break
+        return xs, ys, adopted
 
     # ------------------------------------------------------------------
     @staticmethod
@@ -815,6 +1598,258 @@ class MyOptimizer(FloorplanOptimizer):
                 if not progressed:
                     break
         return x, y, w, h
+
+    # ------------------------------------------------------------------
+    # grouping repair (constructive)
+    # ------------------------------------------------------------------
+    def _attach_comp(self, cg, union, x, y, w, h, bbox, bc):
+        """Rigidly move component `cg` (global block indices, relative layout
+        preserved) so it shares a positive-length edge with the already
+        connected `union`, without overlapping any other block.  Candidate
+        placements are kept inside the current floorplan bbox `bbox` and must
+        keep every boundary-flagged member of `cg` on its required edge, so
+        the attachment cannot raise boundary violations.  Tries flush
+        placements along each side of the union first, then a coarse grid.
+        Mutates x, y and returns True on success."""
+        gx0, gy0, gx1, gy1 = bbox
+        eps = 0.05
+        bx0 = min(x[i] for i in cg)
+        by0 = min(y[i] for i in cg)
+        rel = [(float(x[i] - bx0), float(y[i] - by0)) for i in cg]
+        cw = max(x[i] + w[i] for i in cg) - bx0
+        ch = max(y[i] + h[i] for i in cg) - by0
+
+        def _bc_ok(npos):
+            for k, i in enumerate(cg):
+                b = int(bc[i])
+                if b == 0:
+                    continue
+                nx, ny = npos[k]
+                if (b & 1) and nx > gx0 + eps:
+                    return False
+                if (b & 2) and nx + w[i] < gx1 - eps:
+                    return False
+                if (b & 4) and ny + h[i] < gy1 - eps:
+                    return False
+                if (b & 8) and ny > gy0 + eps:
+                    return False
+            return True
+
+        ux0 = min(x[i] for i in union)
+        uy0 = min(y[i] for i in union)
+        ux1 = max(x[i] + w[i] for i in union)
+        uy1 = max(y[i] + h[i] for i in union)
+        step = max(0.4, 0.2 * min(cw, ch))
+        cands = []
+        for py in np.arange(uy0 - ch, uy1 + 0.5 * step, step):
+            cands.append((float(ux1), float(py)))
+            cands.append((float(ux0 - cw), float(py)))
+        for px in np.arange(ux0 - cw, ux1 + 0.5 * step, step):
+            cands.append((float(px), float(uy1)))
+            cands.append((float(px), float(uy0 - ch)))
+        for px in np.arange(ux0 - cw, ux1 + step, 2.0 * step):
+            for py in np.arange(uy0 - ch, uy1 + step, 2.0 * step):
+                cands.append((float(px), float(py)))
+        seen = set()
+        uniq = []
+        for px, py in cands:
+            if px < gx0 - eps or py < gy0 - eps \
+                    or px + cw > gx1 + eps or py + ch > gy1 + eps:
+                continue  # would grow the floorplan bbox
+            key = (round(px, 4), round(py, 4))
+            if key in seen:
+                continue
+            seen.add(key)
+            uniq.append((math.hypot(px - bx0, py - by0), px, py))
+        uniq.sort()
+        cgset = set(cg)
+        for _d, px, py in uniq:
+            npos = [(px + rel[k][0], py + rel[k][1]) for k in range(len(cg))]
+            if not _bc_ok(npos):
+                continue
+            ok = True
+            for k, i in enumerate(cg):
+                nx, ny = npos[k]
+                ox = np.minimum(nx + w[i], x + w) - np.maximum(nx, x)
+                oy = np.minimum(ny + h[i], y + h) - np.maximum(ny, y)
+                ov = (ox > 1e-6) & (oy > 1e-6)
+                for j in cgset:
+                    ov[j] = False
+                if ov.any():
+                    ok = False
+                    break
+            if not ok:
+                continue
+            for k, i in enumerate(cg):
+                x[i], y[i] = npos[k]
+            if _components(np.stack([x, y, w, h], 1)[list(union) + list(cg)]) == 1:
+                return True
+            for k, i in enumerate(cg):  # restore original position
+                x[i], y[i] = bx0 + rel[k][0], by0 + rel[k][1]
+        return False
+
+    def _connect_cluster(self, mem, x, y, w, h, fixed, bc, bbox):
+        """Make one disconnected cluster edge-connected by keeping a seed
+        component in place and rigidly attaching the other components to it.
+        Members flagged `fixed` (hard-fixed or preplaced) are never moved.
+        Returns True if at least one component was attached."""
+        rect = np.stack([x, y, w, h], 1)[mem]
+        comps = MyOptimizer._comp_groups(rect)
+        if len(comps) <= 1:
+            return False
+        seed_k = None
+        for k, c in enumerate(comps):
+            if any(fixed[mem[j]] for j in c):
+                if seed_k is None or len(c) > len(comps[seed_k]):
+                    seed_k = k
+        if seed_k is None:
+            seed_k = max(range(len(comps)), key=lambda k: len(comps[k]))
+        union = [mem[j] for j in comps[seed_k]]
+        moved = False
+        others = [c for k, c in enumerate(comps) if k != seed_k]
+        for c in sorted(others, key=len, reverse=True):
+            cg = [mem[j] for j in c]
+            if any(fixed[i] for i in cg):
+                continue  # cannot move a component containing a fixed block
+            if self._attach_comp(cg, union, x, y, w, h, bbox, bc):
+                union += cg
+                moved = True
+                continue
+            # 反向：若被移组件带 boundary 标记（钉在边界上，无法内移），
+            # 则改为把当前已连通片整体贴到它上面（union 无 fixed 成员时可行）。
+            if not any(fixed[i] for i in union) \
+                    and self._attach_comp(list(union), cg, x, y, w, h, bbox, bc):
+                union += cg
+                moved = True
+        return moved
+
+    def _connect_cluster_bridge(self, mem, x, y, w, h, fixed, bc, bbox):
+        """跨边增强版 cluster 连通：把组件分成「锚」(含 fixed 或 boundary
+        成员, 只能沿自身边滑动) 与「自由」(无约束, 可任意移动)；先让自由
+        组件相互桥接 / 贴到锚上把连通片撑大, 再尝试把锚沿边滑贴上来 ——
+        这样 left 边锚与 bottom 边锚可通过内部自由成员组成的 L 形桥连成
+        一片。仅在最终修复阶段使用（构造阶段仍用保守的 _connect_cluster）。"""
+        rect = np.stack([x, y, w, h], 1)[mem]
+        comps = MyOptimizer._comp_groups(rect)
+        if len(comps) <= 1:
+            return False
+        cgs = [[mem[j] for j in c] for c in comps]
+
+        def _is_anchor(cg):
+            return any(fixed[i] or bc[i] != 0 for i in cg)
+
+        anchors = [cg for cg in cgs if _is_anchor(cg)]
+        free = [cg for cg in cgs if not _is_anchor(cg)]
+        if not anchors:
+            if not free:
+                return False
+            anchors = [max(free, key=len)]
+            free = [cg for cg in free if cg is not anchors[0]]
+        unions = [list(cg) for cg in anchors]
+
+        moved = False
+        # 1) 自由组件优先贴到任意已连通片, 撑大连通片
+        pend = sorted(free, key=len, reverse=True)
+        changed = True
+        while changed:
+            changed = False
+            rest = []
+            for cg in pend:
+                hit = -1
+                for ui, u in enumerate(unions):
+                    if self._attach_comp(cg, u, x, y, w, h, bbox, bc):
+                        unions[ui] = u + cg
+                        hit = ui
+                        moved = True
+                        changed = True
+                        break
+                if hit < 0:
+                    rest.append(cg)
+            pend = rest
+        # 2) 仍未贴上的自由组件, 尝试把某个「纯自由」连通片整体贴到它上面
+        for cg in list(pend):
+            done = False
+            for ui, u in enumerate(unions):
+                if any(fixed[i] or bc[i] != 0 for i in u):
+                    continue
+                if self._attach_comp(list(u), cg, x, y, w, h, bbox, bc):
+                    unions[ui] = u + cg
+                    done = moved = True
+                    break
+            if not done:
+                unions.append(list(cg))
+        # 3) 最后把锚组件沿边滑贴到已连通片上
+        for ui, u in enumerate(list(unions)):
+            if not any(fixed[i] or bc[i] != 0 for i in u):
+                continue
+            for uj, v in enumerate(unions):
+                if uj == ui or not any(fixed[i] or bc[i] != 0 for i in v):
+                    continue
+                if self._attach_comp(list(v), list(u), x, y, w, h, bbox, bc):
+                    unions[ui] = list(u) + list(v)
+                    unions[uj] = []
+                    moved = True
+                elif not any(fixed[i] for i in u) \
+                        and self._attach_comp(list(u), list(v),
+                                             x, y, w, h, bbox, bc):
+                    unions[ui] = list(u) + list(v)
+                    unions[uj] = []
+                    moved = True
+        return moved
+
+    def _repair_grouping(self, x, y, w, h, clusters, pre, con_t, area_t,
+                         b2b_t, p2b_t, pins_t, tp_t, bridge=False):
+        """Constructive grouping fix: rebuild each disconnected cluster by
+        rigidly attaching its components to a seed component (unchanged w,h),
+        never moving hard-fixed / preplaced blocks.  Accept a cluster only if
+        the official grouping violations strictly drop while boundary+mib do
+        not rise.
+
+        x, y are modified in place; w, h untouched.  Returns #accepted."""
+        if FLOORSET_GROUPING_REPAIR != "1":
+            return 0
+        n = len(x)
+        targets = [m for m in clusters if len(m) >= 2]
+        if not targets:
+            return 0
+        fixed = np.array([bool(con_t[i, 0] != 0 or con_t[i, 1] != 0)
+                          for i in range(n)])
+        bc = np.array([int(con_t[i, 4]) for i in range(n)])
+        bbox = (float(x.min()), float(y.min()),
+                float((x + w).max()), float((y + h).max()))
+
+        def _viol():
+            pos = [(float(x[i]), float(y[i]), float(w[i]), float(h[i]))
+                   for i in range(n)]
+            m = evaluate_solution(
+                {"positions": pos, "runtime": 1.0},
+                {"hpwl_baseline": 1.0, "area_baseline": 1.0},
+                con_t, b2b_t, p2b_t, pins_t, area_t,
+                [tuple(r) for r in tp_t.tolist()])
+            return m.grouping_violations, m.boundary_violations, m.mib_violations
+
+        rect = np.stack([x, y, w, h], 1)
+        if sum(_components(rect[m]) - 1 for m in targets) <= 0:
+            return 0
+
+        g_b, b_b, m_b = _viol()
+        accepted = 0
+        for tgt in targets:
+            mem = [int(i) for i in tgt]
+            if _components(np.stack([x, y, w, h], 1)[mem]) <= 1:
+                continue
+            old = {i: (float(x[i]), float(y[i])) for i in mem}
+            _conn = self._connect_cluster_bridge if bridge else self._connect_cluster
+            if not _conn(mem, x, y, w, h, fixed, bc, bbox):
+                continue
+            g_a, b_a, m_a = _viol()
+            if g_a < g_b and (b_a + m_a) <= (b_b + m_b):
+                g_b, b_b, m_b = g_a, b_a, m_a
+                accepted += 1
+            else:
+                for i in mem:
+                    x[i], y[i] = old[i]
+        return accepted
 
     @staticmethod
     def _feasible(cand, area, con, tp, fixed, pre):
