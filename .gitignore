@@ -42,6 +42,7 @@ LiteTensorData/
 *.swo
 
 # Results and logs (optional - contestants may want to track these)
+outputs/
 *_results.json
 *.log
 

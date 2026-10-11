@@ -15,14 +15,14 @@ CPU-only baseline for the ICCAD 2026 FloorSet-Lite contest. New files only:
 
 ## Retrain
 ```bash
-cd /home/almalinux/Learning/CAD/FloorSet
+cd "$(git rev-parse --show-toplevel)"
 .venv/bin/python ml_baseline/train.py --max-samples 12000 --epochs 80 \
     --time-budget 2100            # ~14 min CPU; writes ml_baseline/model.pt
 ```
 
 ## Rerun evaluation
 ```bash
-cd /home/almalinux/Learning/CAD/FloorSet/iccad2026contest
+cd "$(git rev-parse --show-toplevel)/iccad2026contest"
 ../.venv/bin/python iccad2026_evaluate.py --evaluate my_optimizer.py --save-solutions
 ```
 

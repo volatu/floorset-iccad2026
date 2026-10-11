@@ -999,9 +999,8 @@ class MyOptimizer(FloorplanOptimizer):
 # self-test: O(n^2) no-overlap assertion on >= 6 validation cases
 # =============================================================================
 def _selftest():
-    sys.path.insert(0, "/home/almalinux/Learning/CAD/FloorSet")
     from iccad2026_evaluate import ContestEvaluator  # noqa: E402
-    ev = ContestEvaluator(data_path="/home/almalinux/Learning/CAD/FloorSet",
+    ev = ContestEvaluator(data_path=_HERE.parent,
                           verbose=False)
     ev._load_dataset()
     ds = ev.dataset

@@ -17,9 +17,9 @@ import torch
 
 from pathlib import Path
 
-REPO = str(Path(__file__).resolve().parent)
-sys.path.insert(0, REPO)
-sys.path.insert(0, os.path.join(REPO, "iccad2026contest"))
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "iccad2026contest"))
 
 from iccad2026_evaluate import ContestEvaluator, evaluate_solution  # noqa: E402
 import my_optimizer as v1  # noqa: E402

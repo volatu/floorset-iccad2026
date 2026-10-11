@@ -6,14 +6,17 @@
    对照 GT 结构地板。
 """
 import json
+import os
 import sys
+from pathlib import Path
 
 import numpy as np
 import torch
 from shapely.geometry import box
 
-sys.path.insert(0, "/home/almalinux/Learning/CAD/FloorSet")
-sys.path.insert(0, "/home/almalinux/Learning/CAD/FloorSet/iccad2026contest")
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "iccad2026contest"))
 
 from iccad2026_evaluate import ContestEvaluator  # noqa: E402
 from utils import (  # noqa: E402
@@ -21,8 +24,6 @@ from utils import (  # noqa: E402
 )
 import my_optimizer as v1  # noqa: E402
 import my_optimizer_v2 as m2  # noqa: E402
-
-REPO = "/home/almalinux/Learning/CAD/FloorSet"
 
 # ---------------------------------------------------------------------
 def n_soft_of(con):
@@ -58,8 +59,15 @@ def main():
     ev = ContestEvaluator(data_path=REPO, verbose=False)
     ev._load_dataset()
 
-    v1res = {r['test_id']: r for r in json.load(open('/tmp/opencode/evals/v1.json'))['test_results']}
-    v2res = {r['test_id']: r for r in json.load(open('/tmp/opencode/evals/v2gt.json'))['test_results']}
+    eval_dir = Path(os.environ.get("FLOORSET_EVAL_DIR", REPO / "outputs" / "evals"))
+    v1res = {
+        r['test_id']: r
+        for r in json.loads((eval_dir / "v1.json").read_text())['test_results']
+    }
+    v2res = {
+        r['test_id']: r
+        for r in json.loads((eval_dir / "v2gt.json").read_text())['test_results']
+    }
 
     hg_pred_all, hg_pred_rel_all, vb_gt_all, vg_gt_all, vm_gt_all = [], [], [], [], []
     vb_v2_all, vg_v2_all, vm_v2_all, ns_all = [], [], [], []

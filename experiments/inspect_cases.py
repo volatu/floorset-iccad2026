@@ -1,10 +1,20 @@
 """Inspect FloorSet validation set: constraint prevalence + GT feasibility."""
-import sys, json, collections, statistics
-sys.path.insert(0, "/home/almalinux/Learning/CAD/FloorSet")
-sys.path.insert(0, "/home/almalinux/Learning/CAD/FloorSet/iccad2026contest")
+import json
+import os
+import sys
+import collections
+import statistics
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "iccad2026contest"))
+
 from iccad2026_evaluate import ContestEvaluator, evaluate_solution
 
-REPO = "/home/almalinux/Learning/CAD/FloorSet"
+OUTPUT_DIR = Path(os.environ.get("FLOORSET_OUTPUT_DIR", REPO / "outputs"))
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
 ev = ContestEvaluator(data_path=REPO, verbose=False)
 ev._load_dataset()
 ds = ev.dataset
@@ -49,5 +59,7 @@ dens = [r['density'] for r in rows]
 print(f"packing density min/med/max: {min(dens):.3f}/{statistics.median(dens):.3f}/{max(dens):.3f}")
 ns = [r['n'] for r in rows]
 print(f"n: min={min(ns)} max={max(ns)}  first5={ns[:5]} last5={ns[-5:]}")
-json.dump(rows, open("/tmp/opencode/case_stats.json", "w"), indent=1)
-print("saved /tmp/opencode/case_stats.json")
+stats_path = OUTPUT_DIR / "case_stats.json"
+with stats_path.open("w") as f:
+    json.dump(rows, f, indent=1)
+print(f"saved {stats_path}")

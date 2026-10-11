@@ -17,17 +17,20 @@ import sys
 
 import numpy as np
 import torch
+from pathlib import Path
 
-sys.path.insert(0, "/home/almalinux/Learning/CAD/FloorSet")
-sys.path.insert(0, "/home/almalinux/Learning/CAD/FloorSet/iccad2026contest")
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "iccad2026contest"))
 
 from iccad2026_evaluate import ContestEvaluator, evaluate_solution  # noqa: E402
 import my_optimizer as v1  # noqa: E402
 import my_optimizer_v2 as v2mod  # noqa: E402
 
-REPO = "/home/almalinux/Learning/CAD/FloorSet"
 K = int(os.environ.get("K_SAMPLES", "6"))
-OUT = os.environ.get("OUT", "/tmp/opencode/proxy_align.json")
+OUTPUT_DIR = Path(os.environ.get("FLOORSET_OUTPUT_DIR", REPO / "outputs"))
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+OUT = Path(os.environ.get("OUT", OUTPUT_DIR / "proxy_align.json"))
 
 
 # ---------------------------------------------------------------------
@@ -84,9 +87,9 @@ def main():
     ds = ev.dataset
 
     # ---- 选取 n 分散的 K 个样本 ----
-    stats_path = "/tmp/opencode/case_stats.json"
+    stats_path = OUTPUT_DIR / "case_stats.json"
     if os.path.exists(stats_path):
-        rows = json.load(open(stats_path))
+        rows = json.loads(stats_path.read_text())
         rows = [r for r in rows if r['n'] > 0]
         rows.sort(key=lambda r: r['n'])
         picks = [rows[int(i * (len(rows) - 1) / max(K - 1, 1))]['idx'] for i in range(K)]
@@ -219,7 +222,8 @@ def main():
         spearman_base=s_base, spearman_gt=s_gt,
         gt_area_relerr_max=max(area_check) if area_check else None,
         rows=rows_out, per_sample=per_sample)
-    json.dump(summary, open(OUT, "w"), indent=1)
+    with OUT.open("w") as f:
+        json.dump(summary, f, indent=1)
 
     print("\n==== 逐样本排序（左优右劣）====")
     for p in per_sample:
