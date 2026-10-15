@@ -8,7 +8,7 @@ dependencies = [
     "matplotlib==3.9.0",
     "numpy>=1.24.0",
     "requests==2.33.0",
-    "shapely==2.0.5",
+    "shapely>=2.0.6",
     "torch>=2.0.0",
     "tqdm==4.66.4",
 ]
