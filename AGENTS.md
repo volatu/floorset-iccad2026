@@ -58,16 +58,10 @@ uv run python experiments/proxy_align_check.py
 - 新机制必须带**官方口径验收门**（`evaluate_solution`）：仅当 cost / vrel 不升才
   采纳，否则自动回退——`my_optimizer_v2.py` 里所有构造候选都遵守此模式，照抄。
 
-## 5. 主线优化器的 A/B 开关（环境变量）
+## 5. 优化器的 A/B 开关（环境变量）
 
-| 开关 | 默认 | 作用 |
-|---|---|---|
-| `FLOORSET_PROXY` | `gt` | SA 内部目标：`gt` = 镜像官方 GT 参考 proxy（A1 后标准）；`base` = 旧自指目标（对照审计） |
-| `FLOORSET_GROUPING_REPAIR` | `1` | 构造层 + 收尾的 cluster 连片修复 |
-| `FLOORSET_V2_RIGID_CLUSTER` | `1` | cluster 零间隙刚性单元构造 |
-| `FLOORSET_V2_EDGE_RIBBON` / `_PACK` | `1` | 跨边 cluster ribbon 构造候选（局部保 bbox / 全局重排） |
-| `FLOORSET_V2_PRED_ORDER` | `1` | 模型预测位置排序的构造候选 |
-| `FLOORSET_V3` / `_WARM` / `_BOUNDARY` | — | v3 实验开关（存档，一般不用） |
+各优化器的 `FLOORSET_*` 环境变量开关属于易变的实现细节，**由 A 轨在自己维护的
+`docs/atrack.md` 中登记和更新**，本文件不逐一列举，避免版本演进后文档失步。
 
 ## 6. 实验与协作纪律
 
