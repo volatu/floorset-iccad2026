@@ -45,9 +45,9 @@ from iccad2026_evaluate import (                            # noqa: E402
     evaluate_solution,
 )
 
-DEFAULT_MANIFEST = _ROOT / "LiteTensorData" / "tuning_set.json"
+DEFAULT_MANIFEST = _ROOT / "outputs" / "tuning" / "tuning_set.json"
 DEFAULT_OUTDIR = Path(os.environ.get(
-    "FLOORSET_TUNE_DIR", str(Path.home() / "IC_design" / "logs" / "tune")))
+    "FLOORSET_TUNE_DIR", str(_ROOT / "outputs" / "evals" / "tuning")))
 CLASS_FALLBACK = ("MyOptimizer", "Optimizer", "ContestOptimizer")
 
 

@@ -59,6 +59,7 @@ def build_index(files, cache: Path, rebuild=False):
             print(f"复用分片索引缓存: {cache}（{len(idx)} 条）")
             return idx
         print("缓存条目数与分片数不符，重建索引")
+    cache.parent.mkdir(parents=True, exist_ok=True)
     print(f"建立分片索引（{len(files)} 个分片，8 进程并行读）...")
     idx = {}
     with ProcessPoolExecutor(8) as ex:
@@ -84,7 +85,7 @@ def main():
     ap.add_argument("--max-samples", type=int, default=12000,
                     help="与 train.py 一致，用于确定要排除的训练文件")
     ap.add_argument("--data", default=str(DEFAULT_DATA))
-    ap.add_argument("--out", default=str(ROOT / "LiteTensorData" / "tuning_set.json"))
+    ap.add_argument("--out", default=str(ROOT / "outputs" / "tuning" / "tuning_set.json"))
     ap.add_argument("--rebuild-index", action="store_true")
     args = ap.parse_args()
 
@@ -93,7 +94,7 @@ def main():
         raise SystemExit(f"没有在 {args.data} 下找到 worker_*/layouts*.th")
     print(f"分片总数: {len(files)}")
 
-    cache = Path(args.data).parent / "shard_index.json"
+    cache = ROOT / "outputs" / "tuning" / "shard_index.json"
     idx = build_index(files, cache, args.rebuild_index)
     bad = [f for f, v in idx.items() if v["n"] is None]
     if bad:
