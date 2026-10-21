@@ -249,15 +249,21 @@ def _bands(n, w, h, bcode, core, cx0, cy0, cx1, cy1):
     return pos
 
 
-def _push_apart(pos, w, h, iters=25):
-    """Simple overlap repair: push the later block up until no overlap."""
+def _push_apart(pos, w, h, iters=25, seed=0):
+    """Simple overlap repair: push the later block up until no overlap.
+
+    order 的洗牌用**局部** random.Random(seed)，同一输入永远得到同一结果。
+    （原实现用全局 random.shuffle：Python 每进程用 OS 熵播种，导致评测
+      结果跨进程漂移 2~3/100 个案例，且不可复现。）
+    """
     import random
+    rng = random.Random(seed)
     n = len(pos)
     for _ in range(iters):
         ov = 0
         for _sweep in range(3):
             order = list(range(n))
-            random.shuffle(order)
+            rng.shuffle(order)
             for a_i in range(n):
                 i = order[a_i]
                 for j in range(n):
