@@ -21,8 +21,8 @@ sys.path.insert(0, os.path.join(_ROOT, "iccad2026contest"))
 
 from iccad2026_evaluate import evaluate_solution  # noqa: E402
 
-DATA = os.path.join(_ROOT, "LiteTensorDataSubset", "floorset_lite")
-_TRAIN_N_FILES = 108
+DATA = os.environ.get("FLOORSET_DATA", os.path.join(_ROOT, "LiteTensorData", "floorset_lite"))
+_TRAIN_N_FILES = int(os.environ.get("FLOORSET_TRAIN_FILES", "108"))
 
 
 def _all_files():
