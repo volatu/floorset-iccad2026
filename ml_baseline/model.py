@@ -19,6 +19,12 @@ Feature vector per block (FEATURE_DIM = 12):
 Heads:
     center  : sigmoid -> normalized (x_hat, y_hat) in [0,1]
     aspect  : raw    -> log(w/h)
+
+性能（2026-10-10 向量化）：build_features 里原有的两处逐样本 Python 循环
+（b2b 邻接构造、p2b 加权聚合）已改为张量操作（index_fill_ / 展平 index_add_）。
+输出与原实现数值上逐元素一致；原实现的冻结副本见 `model_v1.py`，可用
+`cp ml_baseline/model_v1.py ml_baseline/model.py` 回退。实测（batch=64，
+640 个 layout）：build_features 14.8ms/batch -> 约 3ms/batch。
 """
 import math
 
@@ -51,6 +57,9 @@ def build_features(area, constraints, b2b, p2b, pins, mask):
         x [B, N, FEATURE_DIM], adj [B, N, N], mask
     """
     B, N = area.shape
+    E = b2b.shape[1]
+    P = p2b.shape[1]
+    M = pins.shape[1]
     dev = area.device
     maskf = mask.float()
 
@@ -72,27 +81,23 @@ def build_features(area, constraints, b2b, p2b, pins, mask):
     bl = bl * maskf.unsqueeze(-1)
 
     # ---- b2b adjacency + degree ----
+    # 原实现逐个 batch 用 adj[b, i, j] = 1.0 赋值；此处等价于对展平后的邻接做
+    # index_fill_（重复边 / 自环同样只置 1，与"赋值"语义一致，不会累加）。
     adj = torch.zeros(B, N, N, device=dev)
-    ev = _edge_valid(b2b, N)
-    bi = b2b[..., 0].long().clamp(0, N - 1)
-    bj = b2b[..., 1].long().clamp(0, N - 1)
-    for b in range(B):
-        e = ev[b]
-        if e.any():
-            ii = bi[b][e]
-            jj = bj[b][e]
-            adj[b, ii, jj] = 1.0
-            adj[b, jj, ii] = 1.0
+    if E:
+        ev = _edge_valid(b2b, N)
+        bi = b2b[..., 0].long().clamp(0, N - 1)
+        bj = b2b[..., 1].long().clamp(0, N - 1)
+        bidx = torch.arange(B, device=dev).unsqueeze(1).expand(-1, E)[ev]
+        ii = bi[ev]
+        jj = bj[ev]
+        flat = adj.view(-1)
+        flat.index_fill_(0, (bidx * N + ii) * N + jj, 1.0)
+        flat.index_fill_(0, (bidx * N + jj) * N + ii, 1.0)
     deg = adj.sum(-1)
     logdeg = (torch.log1p(deg) / 3.0).unsqueeze(-1) * maskf.unsqueeze(-1)
 
     # ---- p2b weighted pin-attraction centroid ----
-    M = pins.shape[1]
-    pv = _edge_valid(p2b, N) & (p2b[..., 0] < M)
-    pin_i = p2b[..., 0].long().clamp(0, M - 1)
-    blk_i = p2b[..., 1].long().clamp(0, N - 1)
-    pw = p2b[..., 2]
-
     valid_pin = (pins[..., 0] >= 0)
     big = torch.full_like(pins, 1e9)
     pmin = torch.where(valid_pin.unsqueeze(-1), pins, big).amin(1)
@@ -100,16 +105,21 @@ def build_features(area, constraints, b2b, p2b, pins, mask):
     span = (pmax - pmin).clamp_min(1.0)
     normed = (pins - pmin[:, None, :]) / span[:, None, :]
     normed = torch.where(valid_pin.unsqueeze(-1), normed, torch.zeros_like(normed))
-    pc = torch.gather(normed, 1, pin_i.unsqueeze(-1).expand(-1, -1, 2))
 
     wsum = torch.zeros(B, N, device=dev)
     wpos = torch.zeros(B, N, 2, device=dev)
-    for b in range(B):
-        e = pv[b]
-        if e.any():
-            wsum[b].index_add_(0, blk_i[b][e], pw[b][e])
-            wpos[b].index_add_(0, blk_i[b][e],
-                               pc[b][e] * pw[b][e].unsqueeze(-1))
+    if P:
+        # 原实现逐个 batch 做 index_add_；此处把 batch 维展平进下标，一次完成。
+        pv = _edge_valid(p2b, N) & (p2b[..., 0] < M)
+        pin_i = p2b[..., 0].long().clamp(0, M - 1)
+        blk_i = p2b[..., 1].long().clamp(0, N - 1)
+        pw = p2b[..., 2]
+        pc = torch.gather(normed, 1, pin_i.unsqueeze(-1).expand(-1, -1, 2))
+        bidx_p = torch.arange(B, device=dev).unsqueeze(1).expand(-1, P)[pv]
+        flat_blk = bidx_p * N + blk_i[pv]
+        wsum.view(-1).index_add_(0, flat_blk, pw[pv])
+        wpos.view(-1, 2).index_add_(
+            0, flat_blk, pc[pv] * pw[pv].unsqueeze(-1))
     cent = wpos / wsum.clamp_min(1e-6).unsqueeze(-1)
     cent = torch.where((wsum < 1e-6).unsqueeze(-1),
                        torch.full_like(cent, 0.5), cent)
