@@ -167,3 +167,48 @@ effects is still unverified.
   predicting the mean, corr 0.153) -> never use it as the improvement metric.
 - `uv.lock` and `pyproject.toml` are currently out of sync: `uv sync --locked`
   fails, use `uv sync --frozen` (do not run `uv lock` casually).
+
+### B2.0 attribution: the position head has no headroom left (2026-10-21)
+
+`experiments/oracle_ceiling.py` monkey-patches `my_optimizer.predict` (the only
+ML interface) and runs five variants over the 1000-sample tuning set with the
+v1 pipeline. Same samples for every variant, so the numbers are paired
+(bootstrap 95% CI over 1000 cases):
+
+| variant | weighted | mean | vs model (paired diff, 95% CI) |
+|---|---|---|---|
+| none (no model) | 4.1708 | 4.3847 | +0.100 [+0.058, +0.141] -> model better |
+| model (current) | **4.0197** | **4.2844** | baseline |
+| center (GT centres) | 3.9865 | 4.2761 | -0.008 [-0.052, +0.036] -> indistinguishable |
+| shape (GT w/h) | 4.0925 | 4.3370 | +0.053 [+0.004, +0.102] -> model better |
+| both (GT centre + GT w/h) | 4.1193 | 4.3607 | +0.076 [+0.025, +0.128] -> model better |
+
+Reading:
+
+- The current model is worth **~0.10 cost (unweighted) / 0.15 (weighted)** over
+  having no model at all, and the gain **grows with n** (-0.045 at n=20-39,
+  -0.102 at 60-79, -0.159 at 100-119, -0.199 at 120) -- i.e. it pays off
+  exactly where the official `e^(n/12)` weighting is concentrated.
+- **Oracle GT centres buy nothing**: replacing the centre head with the ground
+  truth is indistinguishable from the current model, and the per-bucket delta
+  (model - center) oscillates within +-0.06 with no trend. Better centre
+  regression cannot move the score.
+- **Oracle GT shapes are worse than the model's shapes**, and the full
+  GT-imitation (`both`) is statistically indistinguishable from having no model
+  at all. The model's smooth shapes behave as a better packer prior than the GT
+  values, which are coupled to GT's own topology (and v1 averages `log r` per
+  MIB group, where GT areas differ by a median of 140%).
+- Consequence for B2: "predict GT better" is exhausted. Further gains require
+  changing **what** is predicted (a packer-aware target: order, cluster/edge
+  assignment, density) or a cost-aware training objective -- not more capacity
+  or better imitation.
+- Caveat: this is the **v1** pipeline. v2 consumes `predict()` differently (SA
+  seeds and moves), so repeat this probe on v2 before closing the
+  model-improvement path.
+
+Run:
+```bash
+uv run python experiments/oracle_ceiling.py                    # 1000 samples
+uv run python experiments/oracle_ceiling.py --limit-per-n 2    # quick check
+uv run python ml_baseline/tune_eval.py --compare oracle_model.json oracle_center.json
+```

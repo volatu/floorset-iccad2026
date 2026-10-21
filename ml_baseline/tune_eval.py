@@ -74,6 +74,19 @@ def load_optimizer(path):
 
 
 # ------------------------------------------------------------------ sample
+def gt_targets(fp_sol, n):
+    """与 ml_baseline/train.py::make_targets 完全一致的 GT 目标（center, logr）。"""
+    f = fp_sol[:n]
+    w, h, x, y = f[:, 0], f[:, 1], f[:, 2], f[:, 3]
+    cx, cy = x + w / 2, y + h / 2
+    xmin, ymin = x.min(), y.min()
+    xr = ((x + w).max() - xmin).clamp_min(1e-6)
+    yr = ((y + h).max() - ymin).clamp_min(1e-6)
+    center = torch.stack([(cx - xmin) / xr, (cy - ymin) / yr], dim=-1)
+    logr = torch.log((w / h).clamp_min(1e-6))
+    return center, logr
+
+
 def load_sample(root, shard_rel, layout):
     """读一个 sample，返回 solve() 与 evaluate_solution() 需要的全部输入。"""
     obj = torch.load(str(Path(root) / shard_rel))
@@ -91,12 +104,14 @@ def load_sample(root, shard_rel, layout):
         elif con[i, 0] != 0:                     # fixed: 只给 w,h
             tp[i, 2] = f[i, 0]
             tp[i, 3] = f[i, 1]
+    ctr_gt, lgr_gt = gt_targets(f, n)
     return {
         "n": n, "area": area, "con": con,
         "b2b": b2b[layout].float(), "p2b": p2b[layout].float(),
         "pins": pins[layout].float(), "tp": tp,
         "baseline": {"hpwl_baseline": float(met[layout][6]) + float(met[layout][7]),
                      "area_baseline": float(met[layout][0])},
+        "gt_center": ctr_gt, "gt_logr": lgr_gt,
     }
 
 
