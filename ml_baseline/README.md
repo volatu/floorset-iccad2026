@@ -111,3 +111,59 @@ Ablation (adopted/reverted):
 - Local success bar ≤2.25 was **not met** (2.5064). v4 should prioritise either
   speed (reach the runtime cap) or a representation upgrade (B*-tree/sequence
   pair) for the quality term; do not invest in a GNN interface predictor yet.
+
+## B-track (2026-10): vectorisation, reproducible evaluation, tuning set
+
+### Speed
+`build_features` was rewritten without its two per-sample Python loops (b2b
+adjacency -> `index_fill_`, p2b aggregation -> flattened `index_add_`). Output is
+bit-identical (`torch.equal` on real batches and on edge cases: duplicate /
+self / reverse edges, all-padding, out-of-range indices).
+Measured (6 threads, median of 5 interleaved rounds): 12.38 -> 5.43 ms/batch
+(2.28x); full train step 22.14 -> 15.34 ms; 20-epoch training 134 -> 86 s.
+The previous implementation is frozen in `ml_baseline/model_v1.py`
+(rollback: `cp ml_baseline/model_v1.py ml_baseline/model.py`).
+`--epochs` now defaults to 20 (see the paired result below).
+
+### Reproducibility
+`iccad2026contest/my_optimizer.py::_push_apart` shuffled the repair order with
+the global unseeded `random`, so the same code drifted on 2-3 of the 100
+validation cases between runs (max 0.19). It now uses a per-call
+`random.Random(seed=0)`: two consecutive 100-case runs are case-by-case
+identical and reproduce 3.2591 exactly.
+Note: `my_optimizer_v2.py`'s SA stops on a wall-clock budget
+(`while time.time() < t_end`), so v2 stays non-reproducible by design; A/B runs
+involving v2 need repetition (or an iteration budget).
+
+### Tuning set (B1)
+- `experiments/make_tuning_set.py` -> `outputs/tuning/tuning_set.json`:
+  1000 samples (10 per block count over n=21..120, all 100 workers, 1000
+  distinct shards), excluding the files `train.py` selects.
+- `ml_baseline/tune_eval.py`: weighted e^(n/12) score, per-size buckets,
+  violation breakdown and a paired bootstrap comparison. 0.28 s/sample
+  (~4 min per 1000).
+- Resolution: SE ~0.021, i.e. it resolves ~0.04, whereas the 100-case
+  validation set cannot resolve 0.1.
+- It is a **relative** instrument: its absolute level is higher (4.30 vs 3.32 on
+  the validation set) and its per-size difficulty profile differs, so read the
+  size buckets and verify milestones on the validation set.
+
+Paired results (JSONs under `outputs/evals/tuning/`):
+
+| comparison | paired mean diff | 95% CI | verdict |
+|---|---|---|---|
+| author ckpt vs retrained | +0.025 | [-0.015, +0.067] | indistinguishable |
+| 80 vs 20 epochs | -0.020 | [-0.062, +0.021] | indistinguishable |
+| v1 vs v2 (200 samples) | -1.202 | [-1.330, -1.081] | v2 clearly better |
+
+Transfer check: v2 minus v1 is -1.20 on the tuning set and about -1.02 on the
+validation set (v1 mean cost 3.32 -> v2 ~2.30), i.e. same sign and comparable
+magnitude; spot-checked v2 on test-id 0/50/99 gives 2.047 / 2.129 / 2.896. This
+validates the instrument for **large** effects only; transfer of small (~0.04)
+effects is still unverified.
+
+### Known caveats
+- `val_loss` is 86% the aspect-head term (that head is only 2.4% better than
+  predicting the mean, corr 0.153) -> never use it as the improvement metric.
+- `uv.lock` and `pyproject.toml` are currently out of sync: `uv sync --locked`
+  fails, use `uv sync --frozen` (do not run `uv lock` casually).
