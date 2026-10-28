@@ -2096,17 +2096,52 @@ class MyOptimizer(FloorplanOptimizer):
         if sum(_components(rect[m]) - 1 for m in targets) <= 0:
             return 0
 
-        g_b, b_b, m_b = _viol()
+        # ---- 快速分项计数（官方口径同源 helper），首次与 evaluate_solution
+        # 对账，不一致则本次调用整体回退官方口径 ----
+        mib_col = con_t[:n, 2].detach().cpu().numpy()
+        mib_groups = [np.where(mib_col == g)[0]
+                      for g in np.unique(mib_col[mib_col > 0])]
+        bidx_l = [i for i in range(n) if bc[i]]
+
+        def _counts():
+            r = np.stack([x, y, w, h], 1)
+            g = 0
+            for m in targets:
+                if len(m) >= 2:
+                    g += _components(r[m]) - 1
+            b = _boundary_viol(x, y, w, h, bc, bidx_l)
+            return g, b, _mib_viol(w, h, mib_groups)
+
+        use_fast = True
+        g_b, b_b, m_b = _counts()
+        try:
+            g_o, b_o, m_o = _viol()
+            if (g_o, b_o, m_o) != (g_b, b_b, m_b):
+                use_fast = False
+        except Exception:
+            use_fast = False
+        if not use_fast:
+            g_b, b_b, m_b = _viol()
+
         accepted = 0
         for tgt in targets:
             mem = [int(i) for i in tgt]
-            if _components(np.stack([x, y, w, h], 1)[mem]) <= 1:
+            old_gt = _components(np.stack([x, y, w, h], 1)[mem]) - 1
+            if old_gt <= 0:
                 continue
             old = {i: (float(x[i]), float(y[i])) for i in mem}
             _conn = self._connect_cluster_bridge if bridge else self._connect_cluster
             if not _conn(mem, x, y, w, h, fixed, bc, bbox):
                 continue
-            g_a, b_a, m_a = _viol()
+            if use_fast:
+                # 只动了一个 cluster：grouping 按差量更新；boundary 全量
+                # 重算（|bidx| 小）；mib 不受 x/y 影响，保持 m_b
+                new_gt = _components(np.stack([x, y, w, h], 1)[mem]) - 1
+                g_a = g_b - old_gt + new_gt
+                b_a = _boundary_viol(x, y, w, h, bc, bidx_l)
+                m_a = m_b
+            else:
+                g_a, b_a, m_a = _viol()
             if g_a < g_b and (b_a + m_a) <= (b_b + m_b):
                 g_b, b_b, m_b = g_a, b_a, m_a
                 accepted += 1
