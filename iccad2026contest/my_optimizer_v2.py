@@ -66,6 +66,16 @@ EPS = 1e-6
 # =========================================================================
 _PROXY_MODE = os.environ.get("FLOORSET_PROXY", "gt")
 
+# SA 增量评分开关（profile 后引入，见 outputs/profile/）：
+#   "1" —— SA 热循环用 _IncSA 增量评分（每次 move 只重算受影响块的
+#          HPWL 边 / 所属 cluster 的连通性 / boundary / MIB）
+#   "0" —— 退回每次 move 全量 score()（对照审计）
+_INC_SA = os.environ.get("FLOORSET_V2_INC", "1")
+
+# SA 每案例 wall-clock 预算（秒）；未设置则沿用旧公式 min(18, 3+0.08n)。
+# 设计文档：design/速度项设计与标定方案.md
+_TBUDGET = os.environ.get("FLOORSET_TIME_BUDGET", "")
+
 # =========================================================================
 # grouping 构造层修复开关（默认开启；设 "0" 可整体回退到修复前行为）
 # =========================================================================
@@ -202,6 +212,206 @@ def _has_overlap(x, y, w, h):
     return bool(ov.any())
 
 
+class _IncSA:
+    """SA 热循环增量评分器（公式口径与 _polish 的 score() 完全一致）。
+
+    约定：move 已 tentatively 施加到 x/y/w/h 之后才调用 propose(changed)；
+    propose 只读缓存的旧分量与当前数组，返回 (ns, payload)，不修改任何
+    状态；accept 时 commit(payload, changed) 同步缓存，reject 时无需回滚。
+    构造候选 / 修复等低频路径仍用全量 score()，两条路径共享同一组底层
+    helper（_components / _bbox_area / _hpwl），保证口径一致。
+
+    增量规则：
+      HPWL     —— 只重算 changed 块关联的 b2b 边与 p2b pin 项
+      bbox     —— 全量向量化重算（O(n) 便宜，且必随新状态）
+      grouping —— 只重算 changed 块所属 cluster 的连通分量
+      boundary —— bbox 未变则只重算 changed 块；bbox 变了全量重算
+      MIB      —— 只重算 changed 块所属组的 distinct 形状数
+    """
+
+    __slots__ = ("x", "y", "w", "h", "cx", "cy",
+                 "clusters", "clust_of", "mib_groups", "mib_of",
+                 "bcode", "bidx", "bstat", "bbox",
+                 "b2b_of", "p2b_of", "bi", "bj", "bw",
+                 "pi", "pli", "pw", "ppx", "ppy",
+                 "hp", "cexc", "cexc_total", "bviol", "mexc", "mexc_total",
+                 "n_soft", "hpwl_ref", "gt_area")
+
+    def __init__(self, x, y, w, h, *, clusters, clust_of, mib_groups, mib_of,
+                 bcode, bidx, b2b_of, p2b_of, bi, bj, bw, pi, pli, pw, ppx, ppy,
+                 n_soft, hpwl_ref, gt_area):
+        self.x, self.y, self.w, self.h = x, y, w, h
+        self.clusters, self.clust_of = clusters, clust_of
+        self.mib_groups, self.mib_of = mib_groups, mib_of
+        self.bcode, self.bidx = bcode, bidx
+        self.b2b_of, self.p2b_of = b2b_of, p2b_of
+        self.bi, self.bj, self.bw = bi, bj, bw
+        self.pi, self.pli, self.pw = pi, pli, pw
+        self.ppx, self.ppy = ppx, ppy
+        self.n_soft = n_soft
+        self.hpwl_ref, self.gt_area = hpwl_ref, gt_area
+        # 已接受布局的派生缓存（propose 增量计算的"旧值"来源）
+        self.cx = x + w / 2
+        self.cy = y + h / 2
+        # ---- 分量全量初始化（与全量 score 同口径）----
+        self.hp = _hpwl(self.cx, self.cy, bi, bj, bw, pi, pli, pw, ppx, ppy)
+        rect = np.stack([x, y, w, h], 1)
+        self.cexc = []
+        self.cexc_total = 0
+        for g, idxs in enumerate(clusters):
+            c = (_components(rect[idxs]) - 1) if len(idxs) > 1 else 0
+            self.cexc.append(c)
+            self.cexc_total += c
+        self.mexc = []
+        self.mexc_total = 0
+        for idxs in mib_groups:
+            shapes = {(round(float(w[i]), 4), round(float(h[i]), 4)) for i in idxs}
+            m = len(shapes) - 1
+            self.mexc.append(m)
+            self.mexc_total += m
+        self._recache_bbox_boundary()
+
+    # ---- boundary helper：单块是否违反（bcode 位定义同 _boundary_viol）----
+    def _bviol1(self, i, xmin, ymin, xmax, ymax):
+        x, y, w, h = self.x, self.y, self.w, self.h
+        c = self.bcode[i]
+        if c & 1 and abs(x[i] - xmin) >= EPS:
+            return 1
+        if c & 2 and abs(x[i] + w[i] - xmax) >= EPS:
+            return 1
+        if c & 4 and abs(y[i] + h[i] - ymax) >= EPS:
+            return 1
+        if c & 8 and abs(y[i] - ymin) >= EPS:
+            return 1
+        return 0
+
+    def _recache_bbox_boundary(self):
+        x, y, w, h = self.x, self.y, self.w, self.h
+        xmin, ymin = float(x.min()), float(y.min())
+        xmax, ymax = float((x + w).max()), float((y + h).max())
+        self.bbox = (xmin, ymin, xmax, ymax)
+        self.bstat = np.zeros(len(x), dtype=np.int8)
+        v = 0
+        for i in self.bidx:
+            nv = self._bviol1(i, xmin, ymin, xmax, ymax)
+            self.bstat[i] = nv
+            v += nv
+        self.bviol = v
+
+    def value(self):
+        """当前已接受布局的 proxy 分（供一致性自检）。"""
+        return self.propose(())[0]
+
+    def propose(self, changed):
+        """对 tentative 新状态算 proxy 分；返回 (ns, payload)，不修改状态。"""
+        x, y, w, h = self.x, self.y, self.w, self.h
+        cx = x + w / 2
+        cy = y + h / 2
+        changed = list(changed)
+        # ---- HPWL 增量 ----
+        hp = self.hp
+        edges = set()
+        rows = []
+        for i in changed:
+            edges.update(self.b2b_of[i])
+            rows.extend(self.p2b_of[i])
+        if edges:
+            ocx, ocy = self.cx, self.cy
+            for e in edges:
+                a, b = self.bi[e], self.bj[e]
+                hp -= self.bw[e] * (abs(ocx[a] - ocx[b]) + abs(ocy[a] - ocy[b]))
+            for e in edges:
+                a, b = self.bi[e], self.bj[e]
+                hp += self.bw[e] * (abs(cx[a] - cx[b]) + abs(cy[a] - cy[b]))
+        if rows:
+            ocx, ocy = self.cx, self.cy
+            for r in rows:
+                t = self.pli[r]
+                pk = self.pi[r]
+                hp -= self.pw[r] * (abs(self.ppx[pk] - ocx[t])
+                                    + abs(self.ppy[pk] - ocy[t]))
+            for r in rows:
+                t = self.pli[r]
+                pk = self.pi[r]
+                hp += self.pw[r] * (abs(self.ppx[pk] - cx[t])
+                                    + abs(self.ppy[pk] - cy[t]))
+        # ---- bbox area：全量（向量化 O(n)，便宜）----
+        ar = _bbox_area(x, y, w, h)
+        # ---- grouping：只重算 touched cluster ----
+        gs = sorted({self.clust_of[i] for i in changed if i in self.clust_of})
+        cexc_delta = []
+        cexc_total = self.cexc_total
+        for g in gs:
+            idxs = self.clusters[g]
+            if len(idxs) > 1:
+                rect = np.stack([x[idxs], y[idxs], w[idxs], h[idxs]], 1)
+                new = _components(rect) - 1
+            else:
+                new = 0
+            cexc_delta.append((g, new))
+            cexc_total += new - self.cexc[g]
+        # ---- boundary ----
+        xmin, ymin = float(x.min()), float(y.min())
+        xmax, ymax = float((x + w).max()), float((y + h).max())
+        bstat_upd = []           # (i, new_v)，仅记录变化的块
+        if (xmin, ymin, xmax, ymax) == self.bbox:
+            # bbox 参考未变：未被移动的 boundary 块状态不可能变化
+            bviol = self.bviol
+            for i in changed:
+                if self.bcode[i]:
+                    nv = self._bviol1(i, xmin, ymin, xmax, ymax)
+                    if nv != self.bstat[i]:
+                        bviol += nv - self.bstat[i]
+                        bstat_upd.append((i, nv))
+        else:
+            bviol = 0
+            for i in self.bidx:
+                nv = self._bviol1(i, xmin, ymin, xmax, ymax)
+                bviol += nv
+                if nv != self.bstat[i]:
+                    bstat_upd.append((i, nv))
+        # ---- MIB：只重算 touched 组 ----
+        ms = sorted({self.mib_of[i] for i in changed if i in self.mib_of})
+        mexc_delta = []
+        mexc_total = self.mexc_total
+        for g in ms:
+            idxs = self.mib_groups[g]
+            shapes = {(round(float(w[i]), 4), round(float(h[i]), 4)) for i in idxs}
+            new = len(shapes) - 1
+            mexc_delta.append((g, new))
+            mexc_total += new - self.mexc[g]
+        # ---- 汇总（口径 = score() 的 gt 模式）----
+        v = cexc_total + bviol + mexc_total
+        vrel = v / max(self.n_soft, 1)
+        hg = max(0.0, (hp - self.hpwl_ref) / self.hpwl_ref)
+        ag = max(0.0, (ar - self.gt_area) / self.gt_area)
+        ns = (1.0 + 0.5 * (hg + ag)) * math.exp(2.0 * vrel)
+        payload = (hp, cexc_delta, cexc_total, bviol, bstat_upd,
+                   mexc_delta, mexc_total, (xmin, ymin, xmax, ymax))
+        return ns, payload
+
+    def commit(self, payload, changed):
+        """接受 move 后同步缓存。"""
+        hp, cexc_delta, cexc_total, bviol, bstat_upd, mexc_delta, \
+            mexc_total, bbox = payload
+        self.hp = hp
+        for g, new in cexc_delta:
+            self.cexc[g] = new
+        self.cexc_total = cexc_total
+        self.bviol = bviol
+        for i, nv in bstat_upd:
+            self.bstat[i] = nv
+        for g, new in mexc_delta:
+            self.mexc[g] = new
+        self.mexc_total = mexc_total
+        self.bbox = bbox
+        # 旧中心缓存同步：只有 changed 块的数组条目被修改过
+        x, y, w, h = self.x, self.y, self.w, self.h
+        idx = np.asarray(changed, dtype=int)
+        self.cx[idx] = x[idx] + w[idx] / 2
+        self.cy[idx] = y[idx] + h[idx] / 2
+
+
 # =============================================================================
 # optimizer
 # =============================================================================
@@ -279,6 +489,23 @@ class MyOptimizer(FloorplanOptimizer):
 
         n_soft = len(bidx) + sum(max(0, len(g) - 1) for g in mib_groups) \
             + sum(max(0, len(g) - 1) for g in clusters)
+
+        # ---- 增量评分器所需的索引结构（O(1) 反查，替代每次线性扫 clusters）----
+        clust_of = {}
+        for g, idxs in enumerate(clusters):
+            for i in idxs:
+                clust_of[int(i)] = g
+        mib_of = {}
+        for g, idxs in enumerate(mib_groups):
+            for i in idxs:
+                mib_of[int(i)] = g
+        b2b_of = [[] for _ in range(n)]
+        for e in range(len(bi)):
+            b2b_of[bi[e]].append(e)
+            b2b_of[bj[e]].append(e)
+        p2b_of = [[] for _ in range(n)]
+        for r in range(len(pi)):
+            p2b_of[pli[r]].append(r)
 
         rect = np.stack([x, y, w, h], 1)
         cx, cy = x + w / 2, y + h / 2
@@ -469,7 +696,25 @@ class MyOptimizer(FloorplanOptimizer):
                 rigid_active = bool(cm.any())
 
         # ---------------- SA ----------------
-        t_end = time.time() + min(18.0, 3.0 + 0.08 * n)
+        # 增量评分器：只服务热循环；构造候选/修复仍用全量 score()。
+        # 初始化时与全量 score 做一致性自检，超容差则自动回退全量路径。
+        inc = None
+        if _INC_SA == "1":
+            try:
+                inc = _IncSA(x, y, w, h, clusters=clusters, clust_of=clust_of,
+                             mib_groups=mib_groups, mib_of=mib_of,
+                             bcode=bcode, bidx=bidx, b2b_of=b2b_of,
+                             p2b_of=p2b_of, bi=bi, bj=bj, bw=bw,
+                             pi=pi, pli=pli, pw=pw, ppx=ppx, ppy=ppy,
+                             n_soft=n_soft, hpwl_ref=hpwl_ref, gt_area=gt_area)
+                if abs(inc.value() - cur) > 1e-6 * max(1.0, abs(cur)):
+                    inc = None
+            except Exception:
+                inc = None
+        if _TBUDGET:
+            t_end = time.time() + float(_TBUDGET)
+        else:
+            t_end = time.time() + min(18.0, 3.0 + 0.08 * n)
         rng = np.random.default_rng(0)
         temp0, temp1 = 0.06, 0.004
         t_start = time.time()
@@ -482,6 +727,7 @@ class MyOptimizer(FloorplanOptimizer):
             i = int(soft_ids[rng.integers(len(soft_ids))])
             kind = rng.integers(0, 100)
             revert = None
+            changed = None     # 增量评分：本 move 改动的块集合
 
             if kind < 45:  # directional shift
                 if rigid[i]:  # 刚体成员不被单块 move 拆散
@@ -497,14 +743,11 @@ class MyOptimizer(FloorplanOptimizer):
                     ty /= wtot
                 else:
                     # cluster centroid, else layout centroid
-                    tgt = None
-                    for gi in clusters:
-                        if i in gi:
-                            tgt = gi
-                            break
-                    if tgt is None:
+                    g = clust_of.get(i)
+                    if g is None:
                         tx, ty = (x + w / 2).mean(), (y + h / 2).mean()
                     else:
+                        tgt = clusters[g]
                         tx = (x[tgt] + w[tgt] / 2).mean()
                         ty = (y[tgt] + h[tgt] / 2).mean()
                 dx, dy = tx - (x[i] + w[i] / 2), ty - (y[i] + h[i] / 2)
@@ -520,6 +763,7 @@ class MyOptimizer(FloorplanOptimizer):
                 ox, oy = x[i], y[i]
                 x[i], y[i] = nx, ny
                 revert = ("xy", i, ox, oy)
+                changed = (i,)
 
             elif kind < 52:  # rotate
                 if rigid[i]:  # 刚体成员形状在成体时锁定
@@ -532,6 +776,7 @@ class MyOptimizer(FloorplanOptimizer):
                 ow, oh = w[i], h[i]
                 w[i], h[i] = nw, nh
                 revert = ("wh", i, ow, oh)
+                changed = (i,)
 
             elif kind < 66:  # aspect nudge (area preserved)
                 if rigid[i]:  # 刚体成员形状在成体时锁定
@@ -543,6 +788,7 @@ class MyOptimizer(FloorplanOptimizer):
                 ow, oh = w[i], h[i]
                 w[i], h[i] = nw, nh
                 revert = ("wh", i, ow, oh)
+                changed = (i,)
 
             elif kind < 78:  # swap positions of two soft blocks
                 j = int(soft_ids[rng.integers(len(soft_ids))])
@@ -569,15 +815,13 @@ class MyOptimizer(FloorplanOptimizer):
                     x[j], y[j] = xi2, yi2
                     continue
                 revert = ("swap", i, j, xi, yi, xi2, yi2)
+                changed = (i, j)
 
             else:  # cluster (component) rigid translate
-                tgt = None
-                for gi in clusters:
-                    if i in gi:
-                        tgt = gi
-                        break
-                if tgt is None or len(tgt) < 2:
+                g = clust_of.get(i)
+                if g is None or len(clusters[g]) < 2:
                     continue
+                tgt = clusters[g]
                 if rigid_active and any(pre[m] for m in tgt):
                     # 含 preplaced 成员的 cluster 整体平移会移动 pre（违反硬
                     # 约束），故刚体模式下跳过；由构造层贴合 + 末尾 repair 兜底
@@ -622,19 +866,27 @@ class MyOptimizer(FloorplanOptimizer):
                     x[j] += ddx
                     y[j] += ddy
                 revert = ("comp", moved, ddx, ddy)
+                changed = moved
 
-            ns = score(x, y, w, h)
+            if changed is not None and inc is not None:
+                ns, payload = inc.propose(changed)
+            else:
+                ns = score(x, y, w, h)
+                payload = None
             if ns < best_score:
                 best_score = ns
                 best_state = (x.copy(), y.copy(), w.copy(), h.copy())
             accept = ns <= cur or rng.random() < math.exp(-(ns - cur) / max(T, 1e-6))
             if accept:
                 cur = ns
+                if payload is not None:
+                    inc.commit(payload, changed)
             else:
                 if revert is not None:
                     self._revert(revert, x, y, w, h)
 
         bx, by, bw_, bh = best_state
+        self._sa_moves = it      # 遥测：SA 实际步数（吞吐率评估用）
         # ---- final constructive grouping repair on the chosen layout ----
         # SA 的随机 move 可能把起始布局里的组内贴合重新拆散；这里对最终
         # best_state 再做一次受约束的组内修复，仅当内部 proxy 不劣化时采纳
