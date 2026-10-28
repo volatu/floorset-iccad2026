@@ -123,9 +123,17 @@ def _bl_place(order, w, h, fixed_rects, target_x, target_y, W=None):
 
     fixed_rects: list of (x,y,w,h).  Returns dict idx -> (x,y,w,h).
     Guarantees no overlaps among returned blocks (touching allowed).
+
+    实现：候选集合与 y 计算保持纯 Python 版逐位口径（向量化核心 +
+    候选按 set 迭代序参与平局裁决，lexsort 稳定排序取首个最小），
+    等价性由 experiments/packer_equiv.py 模糊比对保证。
     """
     placed = [(float(x), float(y), float(rw), float(rh))
               for (x, y, rw, rh) in fixed_rects]
+    px_l = [p[0] for p in placed]
+    py_l = [p[1] for p in placed]
+    pw_l = [p[2] for p in placed]
+    ph_l = [p[3] for p in placed]
     res = {}
     for idx in order:
         bw, bh = w[idx], h[idx]
@@ -134,27 +142,34 @@ def _bl_place(order, w, h, fixed_rects, target_x, target_y, W=None):
         cands = {0.0, tx - bw / 2.0}
         if hi is not None:
             cands.add(hi)
-        for (px, py, pw, ph) in placed:
-            cands.add(px + pw)
-            cands.add(px - bw)
-        best = None
-        for cx in cands:
-            if cx < -1e-9:
-                continue
-            if hi is not None:
-                cx = min(cx, hi)
-            y = 0.0
-            for (px, py, pw, ph) in placed:
-                if cx < px + pw - 1e-9 and cx + bw > px + 1e-9:
-                    y = max(y, py + ph)
-            score = (round(y, 9), abs(cx + bw / 2.0 - tx))
-            if best is None or score < best[0]:
-                best = (score, cx, y)
-        if best is None:
-            best = ((0.0, 0.0), 0.0, 0.0)
-        _, cx, y = best
+        for (p_x, p_y, p_w, p_h) in placed:
+            cands.add(p_x + p_w)
+            cands.add(p_x - bw)
+        # 保持 set 迭代序：平局时与原实现裁决一致
+        cxs = np.array(list(cands))
+        keep = cxs >= -1e-9                 # 原逻辑：负数候选直接跳过
+        cxs = np.minimum(cxs, hi)[keep] if hi is not None else cxs[keep]
+        if px_l:
+            px = np.asarray(px_l)
+            py = np.asarray(py_l)
+            pw = np.asarray(pw_l)
+            ph = np.asarray(ph_l)
+            ov = (cxs[:, None] < (px + pw - 1e-9)[None, :]) & \
+                 ((cxs[:, None] + bw) > (px + 1e-9)[None, :])
+            y_arr = np.where(ov, (py + ph)[None, :], 0.0).max(axis=1)
+        else:
+            y_arr = np.zeros(len(cxs))
+        # 字典序键 (round(y,9), |cx+bw/2-tx|)，lexsort 稳定取首个最小
+        k1 = np.round(y_arr, 9)
+        k2 = np.abs(cxs + bw / 2.0 - tx)
+        k = np.lexsort((k2, k1))[0]
+        cx, y = cxs[k], y_arr[k]
         res[idx] = (cx, y, bw, bh)
         placed.append((cx, y, bw, bh))
+        px_l.append(cx)
+        py_l.append(y)
+        pw_l.append(bw)
+        ph_l.append(bh)
     return res
 
 

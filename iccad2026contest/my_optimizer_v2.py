@@ -1046,35 +1046,47 @@ class MyOptimizer(FloorplanOptimizer):
     @staticmethod
     def _bl_place_guided(order, w, h, fixed_rects, target_x, target_y, W, lam):
         """Skyline pick minimising y + lam*|centre - target_x|, so larger lam
-        follows the model's predicted (GT-imitated) x positions more closely."""
+        follows the model's predicted (GT-imitated) x positions more closely.
+
+        实现：向量化核心 + 候选 set 迭代序平局裁决，与纯 Python 版逐位
+        一致（experiments/packer_equiv.py 模糊比对）。"""
         placed = [(float(x), float(y), float(rw), float(rh))
                   for (x, y, rw, rh) in fixed_rects]
+        px_l = [p[0] for p in placed]
+        py_l = [p[1] for p in placed]
+        pw_l = [p[2] for p in placed]
+        ph_l = [p[3] for p in placed]
         res = {}
         for idx in order:
             bw, bh = w[idx], h[idx]
             tx = target_x[idx]
             hi = max(0.0, W - bw)
             cands = {0.0, tx - bw / 2.0}
-            for (px, py, pw, ph) in placed:
-                cands.add(px + pw)
-                cands.add(px - bw)
-            best = None
-            for cx in cands:
-                if cx < -1e-9:
-                    continue
-                cx = min(cx, hi)
-                y = 0.0
-                for (px, py, pw, ph) in placed:
-                    if cx < px + pw - 1e-9 and cx + bw > px + 1e-9:
-                        y = max(y, py + ph)
-                sc = y + lam * abs(cx + bw / 2.0 - tx)
-                if best is None or sc < best[0]:
-                    best = (sc, cx, y)
-            if best is None:
-                best = (0.0, 0.0, 0.0)
-            _, cx, y = best
+            for (p_x, p_y, p_w, p_h) in placed:
+                cands.add(p_x + p_w)
+                cands.add(p_x - bw)
+            cxs = np.array(list(cands))      # 保持 set 迭代序
+            keep = cxs >= -1e-9
+            cxs = np.minimum(cxs, hi)[keep]
+            if px_l:
+                px = np.asarray(px_l)
+                py = np.asarray(py_l)
+                pw = np.asarray(pw_l)
+                ph = np.asarray(ph_l)
+                ov = (cxs[:, None] < (px + pw - 1e-9)[None, :]) & \
+                     ((cxs[:, None] + bw) > (px + 1e-9)[None, :])
+                y_arr = np.where(ov, (py + ph)[None, :], 0.0).max(axis=1)
+            else:
+                y_arr = np.zeros(len(cxs))
+            sc = y_arr + lam * np.abs(cxs + bw / 2.0 - tx)
+            k = int(np.argmin(sc))           # 首个最小：同原严格 < 裁决
+            cx, y = cxs[k], y_arr[k]
             res[idx] = (cx, y, bw, bh)
             placed.append((cx, y, bw, bh))
+            px_l.append(cx)
+            py_l.append(y)
+            pw_l.append(bw)
+            ph_l.append(bh)
         return res
 
     def _pack_cluster_first(self, x0, y0, w, h, pre, bcode, clustv, area,
