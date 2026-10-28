@@ -76,6 +76,10 @@ _INC_SA = os.environ.get("FLOORSET_V2_INC", "1")
 # 设计文档：design/速度项设计与标定方案.md
 _TBUDGET = os.environ.get("FLOORSET_TIME_BUDGET", "")
 
+# SA 每案例步数预算（正整数）。设置且合法时优先于 FLOORSET_TIME_BUDGET，
+# 便于在固定 seed 下做确定性对照实验；未设置/非法值则沿用时间预算。
+_SSTEPS = os.environ.get("FLOORSET_SA_STEPS", "")
+
 # =========================================================================
 # grouping 构造层修复开关（默认开启；设 "0" 可整体回退到修复前行为）
 # =========================================================================
@@ -711,18 +715,44 @@ class MyOptimizer(FloorplanOptimizer):
                     inc = None
             except Exception:
                 inc = None
+        # ---- SA 预算模式：步数预算优先于 wall-clock 预算 ----
+        # 步数语义与 _sa_moves 遥测一致：while 每迭代一次算一步（含被
+        # continue 跳过的非法/刚体 move），即"尝试次数"而非"接受次数"。
+        step_limit = None
+        _sv = _SSTEPS.strip()
+        if _sv:
+            try:
+                _iv = int(_sv)
+                if _iv > 0:
+                    step_limit = _iv
+            except ValueError:
+                step_limit = None
         if _TBUDGET:
-            t_end = time.time() + float(_TBUDGET)
+            try:
+                time_limit = float(_TBUDGET)
+            except ValueError:
+                time_limit = min(18.0, 3.0 + 0.08 * n)
         else:
-            t_end = time.time() + min(18.0, 3.0 + 0.08 * n)
+            time_limit = min(18.0, 3.0 + 0.08 * n)
+        budget_mode = "steps" if step_limit is not None else "time"
+        # 遥测：记录生效模式与两种单位的上限，便于事后换算（步/秒）
+        self._sa_budget_mode = budget_mode
+        self._sa_step_limit = step_limit
+        self._sa_time_limit = time_limit
+        t_end = time.time() + time_limit
         rng = np.random.default_rng(0)
         temp0, temp1 = 0.06, 0.004
         t_start = time.time()
         span = max(0.1, t_end - t_start)
         it = 0
-        while time.time() < t_end:
+        while ((it < step_limit) if step_limit is not None
+               else (time.time() < t_end)):
             it += 1
-            frac = min(1.0, (time.time() - t_start) / span)
+            if step_limit is not None:
+                # 步数模式下退火进度按步数线性推进（首步 0，末步 1）
+                frac = min(1.0, (it - 1) / max(1, step_limit - 1))
+            else:
+                frac = min(1.0, (time.time() - t_start) / span)
             T = temp0 * (temp1 / temp0) ** frac
             i = int(soft_ids[rng.integers(len(soft_ids))])
             kind = rng.integers(0, 100)
@@ -886,7 +916,7 @@ class MyOptimizer(FloorplanOptimizer):
                     self._revert(revert, x, y, w, h)
 
         bx, by, bw_, bh = best_state
-        self._sa_moves = it      # 遥测：SA 实际步数（吞吐率评估用）
+        self._sa_moves = it      # 遥测：SA 实际步数（尝试次数，含被跳过 move）
         # ---- final constructive grouping repair on the chosen layout ----
         # SA 的随机 move 可能把起始布局里的组内贴合重新拆散；这里对最终
         # best_state 再做一次受约束的组内修复，仅当内部 proxy 不劣化时采纳
