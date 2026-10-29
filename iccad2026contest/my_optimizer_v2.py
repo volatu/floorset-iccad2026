@@ -80,6 +80,12 @@ _TBUDGET = os.environ.get("FLOORSET_TIME_BUDGET", "")
 # 便于在固定 seed 下做确定性对照实验；未设置/非法值则沿用时间预算。
 _SSTEPS = os.environ.get("FLOORSET_SA_STEPS", "")
 
+# SA 轨迹追踪目录。设置后 SA 循环逐步写出 (it, best_score) 到
+# <目录>/trace.jsonl，并在几何间隔 checkpoint（100, 200, 400, ...）把
+# 当前 best_state 存为 <目录>/ckpt_<it>.npz（x/y/w/h 四数组）。
+# 仅供 experiments/sa_trace.py 画质量-迭代次数曲线用；默认关闭、零开销。
+_SA_TRACE = os.environ.get("FLOORSET_SA_TRACE", "")
+
 # =========================================================================
 # grouping 构造层修复开关（默认开启；设 "0" 可整体回退到修复前行为）
 # =========================================================================
@@ -745,6 +751,15 @@ class MyOptimizer(FloorplanOptimizer):
         t_start = time.time()
         span = max(0.1, t_end - t_start)
         it = 0
+        # trace 钩子：打开逐步记录文件、初始化几何 checkpoint 计数
+        _trace = _ckpt = None
+        if _SA_TRACE:
+            try:
+                os.makedirs(_SA_TRACE, exist_ok=True)
+                _trace = open(os.path.join(_SA_TRACE, "trace.jsonl"), "w")
+                _ckpt = 100
+            except OSError:
+                _trace = _ckpt = None
         while ((it < step_limit) if step_limit is not None
                else (time.time() < t_end)):
             it += 1
@@ -906,6 +921,13 @@ class MyOptimizer(FloorplanOptimizer):
             if ns < best_score:
                 best_score = ns
                 best_state = (x.copy(), y.copy(), w.copy(), h.copy())
+            if _trace is not None:
+                _trace.write(f'{{"it": {it}, "best": {float(best_score)}}}\n')
+                if it >= _ckpt:
+                    np.savez(os.path.join(_SA_TRACE, f"ckpt_{_ckpt}.npz"),
+                             x=best_state[0], y=best_state[1],
+                             w=best_state[2], h=best_state[3])
+                    _ckpt *= 2
             accept = ns <= cur or rng.random() < math.exp(-(ns - cur) / max(T, 1e-6))
             if accept:
                 cur = ns
@@ -915,6 +937,8 @@ class MyOptimizer(FloorplanOptimizer):
                 if revert is not None:
                     self._revert(revert, x, y, w, h)
 
+        if _trace is not None:
+            _trace.close()
         bx, by, bw_, bh = best_state
         self._sa_moves = it      # 遥测：SA 实际步数（尝试次数，含被跳过 move）
         # ---- final constructive grouping repair on the chosen layout ----
