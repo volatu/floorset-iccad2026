@@ -82,23 +82,37 @@ cd iccad2026contest
 ../.venv/bin/python iccad2026_evaluate.py --evaluate my_optimizer.py    --save-solutions
 ../.venv/bin/python iccad2026_evaluate.py --evaluate my_optimizer_v2.py --save-solutions
 ../.venv/bin/python iccad2026_evaluate.py --evaluate my_optimizer_v3.py --save-solutions
+
+# 加速配置（A 轨步数预算）+ 并行模型采样（B 轨原型）
+FLOORSET_SA_STEPS=100 ../.venv/bin/python iccad2026_evaluate.py \
+    --evaluate ../experiments/opt_v2_psample.py \
+    --output ../outputs/evals/<run_name>.json
 ```
 
 > `*_solutions.json` 为冻结解，可用于 `--score` 复算审计（不重新跑搜索）。
+> 并行采样默认 `σ=0.02`、`K=5+基线`、6 进程持久池，可用 `FLOORSET_SIGMA` /
+> `FLOORSET_SAMPLES` / `FLOORSET_WORKERS` 覆盖。
 
 ## 6. 实验结果（100 案例验证集，RuntimeFactor=1.0 本地）
 
-| 指标 | v1（模仿+打包） | v2（+cluster+SA） | v3（默认=v2） |
-|---|---|---|---|
-| 本地 Total Score | 3.2591 | **2.5063** | 2.5064 |
-| beta-median Total Score（真实运行时） | **2.2814** | 3.6380 | 3.6430 |
-| 可行率 | 100/100 | 100/100 | 100/100 |
-| 平均 cost (min/med/max) | 3.319 (2.06/3.21/5.34) | 2.656 (1.89/2.63/4.75) | 2.648 |
-| 平均 runtime | 0.27 s | 9.12 s | 9.16 s |
-| V_rel（soft） | 0.281 | 0.148 | — |
+| 指标 | v1（模仿+打包） | v2（+cluster+SA，9s） | v3（默认=v2） | v2 fast（steps=100） | v2 fast + 并行采样 |
+|---|---|---|---|---|---|
+| 本地 Total Score | 3.2591 | 2.5063 | 2.5064 | 2.2499 | **2.1483** |
+| beta 校准 Total Score | 2.2814 | 3.6380 | 3.6430 | 1.5749 | **1.5053** |
+| 可行率 | 100/100 | 100/100 | 100/100 | 100/100 | 100/100 |
+| 平均 cost (min/med/max) | 3.319 (2.06/3.21/5.34) | 2.656 (1.89/2.63/4.75) | 2.648 | 2.299 (1.72/2.16/3.54) | **2.174 (1.69/2.11/3.36)** |
+| 平均 runtime | 0.27 s | 9.12 s | 9.16 s | 0.34 s | 0.43 s |
+| V_rel（soft） | 0.281 | 0.148 | — | 0.116 | **0.100** |
 
 - 官方 baseline（`optimizer_template.py`）Total Score 10.0 / 可行 0/100。
-- beta 场下 v1（速度封顶 0.7）反而总分第一：SA 的 9s 被运行时惩罚吃掉。
+- **v2 fast**：A 轨 `FLOORSET_SA_STEPS=100` 步数预算，单次约 0.34s，质量与满预算
+  持平；beta 校准分从满预算的 3.6380 降到 1.5749，已优于 v1 的 2.2814。
+- **并行采样**（`experiments/opt_v2_psample.py`）：同一案例采样 K=5 个扰动预测
+  （σ=0.02），连同父进程无扰动基线并行构造，用 v2 内部 proxy 选优。本地总分
+  2.2499→2.1483（−0.1016，配对 CI [−0.189,−0.039]），beta 1.5749→1.5053
+  （−0.0696，CI [−0.131,−0.025]），98/100 仍吃满 0.7 速度封顶。
+- 注：beta 校准分按 `C_median_runtimes_beta_hidden_update.csv` 的 per-case 中位
+  换算（`test_id = n − 21`）；官方中位数来自 48 核评测环境，对本机 6 核偏保守。
 
 ## 7. 关键发现（供后续工作）
 
@@ -112,6 +126,12 @@ cd iccad2026contest
 4. **速度主导 beta 场**：真实运行时中位数仅 0.6–1.1s/案例，SA 的秒级耗时被重罚。
 5. **分界面富集为真、奖励形态已证伪**：top-10% 权重 b2b 边有 61.5% 真正邻接，但
    在 SA 里奖励"共享边"并未改善官方 cost（v3 Arm C 回退）。
+6. **加速后质量重回唯一杠杆，B 轨增益来自初值多样性**：steps=100 单次 2.2499；
+   并行采样 K=5、σ=0.02 → 2.1483（−0.102）。模型点预测已饱和（oracle center 不显著、
+   oracle shape 为负），候选 proxy 排序已近最优（Spearman 中位 0.995），不再投入重训
+   或学习式 ranker。剩余最大杠杆是 grouping 违反（GT 0.059 vs v2 ~5.2，估算上限
+   −14%~−16%），属 A 轨结构性修复；简单 group-first 候选已证伪（200 例混合仅
+   −0.021，胜负 80/98）。
 
 ## 8. 路线与分工
 
