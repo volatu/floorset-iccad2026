@@ -40,6 +40,7 @@ sys.path.insert(0, str(REPO / 'iccad2026contest'))
 sys.path.insert(0, str(REPO / 'experiments'))
 
 import tune_eval as TE                                      # noqa: E402
+import rank_features as RF                                   # noqa: E402
 from iccad2026_evaluate import evaluate_solution             # noqa: E402
 
 DIAG_OPT = REPO / 'experiments' / 'diag_v2_new.py'
@@ -60,16 +61,17 @@ def official_cost(s, positions):
         {'positions': positions, 'runtime': 1.0}, s['baseline'],
         s['con'], s['b2b'], s['p2b'], s['pins'], s['area'], tp,
         median_runtime=1.0)
-    return float(m.cost), bool(m.is_feasible)
+    return float(m.cost), bool(m.is_feasible), m
 
 
 def worker(task):
-    """一个 (样本, k, seed, sigma, sigma_r, variant) 任务；k=-1 表示无扰动单次。"""
+    """一个 (样本, k, seed, sigma, sigma_r, variant, cluster_sigma) 任务；
+    k=-1 表示无扰动单次。"""
     import torch
     torch.set_num_threads(1)
     os.environ['OMP_NUM_THREADS'] = '1'
 
-    si, k, seed, sigma, sigma_r, variant = task
+    si, k, seed, sigma, sigma_r, variant, cluster_sigma = task
     s = SAMPLES[si]
     n = s['n']
     if k < 0:
@@ -77,7 +79,13 @@ def worker(task):
         NOISE['r'] = None
     else:
         rng = np.random.default_rng(seed)
-        NOISE['c'] = rng.normal(0.0, sigma, size=(n, 2))
+        noise = rng.normal(0.0, sigma, size=(n, 2))
+        if cluster_sigma > 0:
+            clus = s['con'][:, 3]
+            for g in np.unique(clus[clus > 0]):
+                shift = rng.normal(0.0, cluster_sigma, size=2)
+                noise[clus == g] += shift
+        NOISE['c'] = noise
         NOISE['r'] = rng.normal(0.0, sigma_r, size=n)
 
     opt, mod = (OPT2, MOD2) if variant == 1 else (OPT, MOD)
@@ -124,7 +132,13 @@ def main():
     ap.add_argument('--sigma-r', type=float, default=0.10)
     ap.add_argument('--groupfirst', type=int, default=0,
                     help='最后 g 个候选改用 grouping-first 构造（额外候选）')
+    ap.add_argument('--cluster-sigma', type=float, default=0.0,
+                    help='额外给每个 cluster 施加的整组平移噪声（归一化坐标）')
+    ap.add_argument('--dump-features', action='store_true',
+                    help='额外保存候选级特征（训练排序器用）')
     ap.add_argument('--limit-per-n', type=int, default=1)
+    ap.add_argument('--skip-per-n', type=int, default=0,
+                    help='每个 n 跳过前几个案例（分批收集时用）')
     ap.add_argument('--manifest', default=str(TE.DEFAULT_MANIFEST))
     ap.add_argument('--outdir', default=str(TE.DEFAULT_OUTDIR))
     ap.add_argument('--tag', default=None)
@@ -135,10 +149,16 @@ def main():
     man = json.loads(Path(args.manifest).read_text())
     entries = man['entries']
     kept, cnt = [], defaultdict(int)
+    seen = defaultdict(int)
     for e in entries:
-        if cnt[e['n']] < args.limit_per_n:
+        n = e['n']
+        idx = seen[n]
+        seen[n] += 1
+        if idx < args.skip_per_n:
+            continue
+        if cnt[n] < args.limit_per_n:
             kept.append(e)
-            cnt[e['n']] += 1
+            cnt[n] += 1
     entries = kept
     tag = args.tag or f'psample_k{args.k}_w{args.workers}_n{len(entries)}'
     print(f'样例 {len(entries)}；K={args.k}；workers={args.workers}；'
@@ -155,11 +175,12 @@ def main():
         for k in range(args.k):
             variant = 1 if (args.groupfirst and k >= args.k - args.groupfirst) else 0
             tasks.append((si, k, 1000 * si + k + 1, args.sigma, args.sigma_r,
-                          variant))
+                          variant, args.cluster_sigma))
 
     t_all = time.time()
     if args.workers <= 1:
-        results = [worker((si, -1, 0, args.sigma, args.sigma_r, 0))
+        results = [worker((si, -1, 0, args.sigma, args.sigma_r, 0,
+                           args.cluster_sigma))
                    for si in range(len(SAMPLES))]
         results += [worker(t) for t in tasks]
         group_time = None
@@ -173,7 +194,8 @@ def main():
             by_si[t[0]].append(t)
         for si in range(len(SAMPLES)):
             # 单次无扰动：父进程（不计入并行组墙钟）
-            results.append(worker((si, -1, 0, args.sigma, args.sigma_r, 0)))
+            results.append(worker((si, -1, 0, args.sigma, args.sigma_r, 0,
+                                   args.cluster_sigma)))
             t0 = time.time()
             res = pool.map(worker, by_si[si], chunksize=1)
             group_time[si] = time.time() - t0
@@ -186,16 +208,22 @@ def main():
 
     # ---- 汇总：official cost / proxy 选择 ----
     rows = []
+    cand_rows = []
     for si in range(len(SAMPLES)):
         s = SAMPLES[si]
         single = None
         cands = []
+        case_feats = []
         for (rsi, k, variant, pos, proxy, dt) in results:
             if rsi != si:
                 continue
-            cost, feas = official_cost(s, pos)
+            cost, feas, met = official_cost(s, pos)
             item = {'k': k, 'variant': variant, 'cost': cost, 'proxy': proxy,
                     'solve_s': dt, 'feasible': feas}
+            if args.dump_features:
+                item['feats'] = RF.candidate_features(s, pos, met)
+                case_feats.append({'k': k, 'cost': cost, 'proxy': proxy,
+                                   'feats': item['feats']})
             if k < 0:
                 single = item
             else:
@@ -209,8 +237,13 @@ def main():
         proxy_pick_normal = (min(normal_pool, key=lambda c: c['proxy'])
                              if normal_pool else proxy_pick)
         oracle_pick = min(cands, key=lambda c: c['cost'])
+        key = f'{entries[si]["shard"]}#{entries[si]["layout"]}'
+        if args.dump_features:
+            cand_rows.append({'key': key, 'n': s['n'],
+                              'context': RF.case_context(s),
+                              'cands': case_feats})
         rows.append({
-            'key': f'{entries[si]["shard"]}#{entries[si]["layout"]}',
+            'key': key,
             'n': s['n'],
             'single_cost': single['cost'], 'single_proxy': single['proxy'],
             'single_solve_s': single['solve_s'],
@@ -229,7 +262,13 @@ def main():
     out = outdir / f'{tag}.json'
     out.write_text(json.dumps({'tag': tag, 'k': args.k, 'workers': args.workers,
                                'groupfirst': args.groupfirst,
+                               'cluster_sigma': args.cluster_sigma,
                                'sigma': args.sigma, 'rows': rows}, indent=1))
+    if args.dump_features:
+        cf = outdir / f'{tag}_cands.json'
+        cf.write_text(json.dumps({'tag': tag, 'sigma': args.sigma,
+                                  'cases': cand_rows}, indent=1))
+        print(f'  候选特征 -> {cf}')
     ns = [r['n'] for r in rows]
     single = np.array([r['single_cost'] for r in rows])
     prox = np.array([r['proxy_cost'] for r in rows])

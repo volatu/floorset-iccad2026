@@ -15,10 +15,13 @@
   FLOORSET_SA_STEPS=100 ../.venv/bin/python iccad2026_evaluate.py \
       --evaluate ../experiments/opt_v2_psample.py --test-id 0
 """
+import json
 import os
 import sys
 from multiprocessing import get_context
 from pathlib import Path
+
+import numpy as np
 
 _HERE = Path(__file__).resolve().parent
 _ROOT = _HERE.parent
@@ -31,6 +34,7 @@ os.environ.setdefault("FLOORSET_SA_STEPS", "100")
 
 from iccad2026_evaluate import FloorplanOptimizer  # noqa: E402
 import psample_worker                                # noqa: E402
+import rank_features as RF                           # noqa: E402
 
 K_SAMPLES = int(os.environ.get("FLOORSET_SAMPLES", "5"))
 # σ 扫描（100 例）与 400 例确认：σ=0.02 优于 0.05/0.08/0.12
@@ -41,6 +45,14 @@ SIGMA_R = float(os.environ.get("FLOORSET_SIGMA_R", "0.10"))
 # 让总并发 ≈ 核数。6 核机器 → 5 worker + 父进程基线。
 N_WORKERS = int(os.environ.get("FLOORSET_WORKERS",
                                str(max(1, min(6, (os.cpu_count() or 2) - 1)))))
+ALPHA = float(os.environ.get("FLOORSET_ALPHA", "-0.5"))
+RANKER_PATH = Path(os.environ.get("FLOORSET_RANKER",
+                                  str(_HERE / "ranker_linear.json")))
+# 排序器默认开启：800 例训练（跨 worker CV）在官方 100 例验证上
+# local 2.1483->2.1312、beta 1.5053->1.4955、V_rel 0.1003->0.0911，
+# 但配对 CI 含 0，且运行时中位 0.352->0.384s。设 FLOORSET_RANKER_OFF=1
+# 可回退到纯 proxy 选择。
+RANKER_OFF = os.environ.get("FLOORSET_RANKER_OFF", "0") == "1"
 
 
 class MyOptimizer(FloorplanOptimizer):
@@ -50,6 +62,16 @@ class MyOptimizer(FloorplanOptimizer):
         d.DIAG_ENABLED = True
         self._d = d
         self._fallback = d.MyOptimizer(verbose=verbose)
+        self._rank = None
+        if not RANKER_OFF and RANKER_PATH.exists():
+            try:
+                rk = json.loads(RANKER_PATH.read_text())
+                self._rank = (rk["features"], np.array(rk["w"], dtype=float),
+                              np.array(rk["mu"], dtype=float),
+                              np.array(rk["sd"], dtype=float))
+            except Exception as e:  # pragma: no cover
+                if verbose:
+                    print(f"[psample] ranker load failed: {e}")
         self._pool = None
         if N_WORKERS > 1:
             try:
@@ -65,10 +87,36 @@ class MyOptimizer(FloorplanOptimizer):
                 self._pool = None
         if verbose:
             print(f"[psample] K={K_SAMPLES} sigma={SIGMA} workers={N_WORKERS} "
-                  f"steps={os.environ.get('FLOORSET_SA_STEPS')}")
+                  f"steps={os.environ.get('FLOORSET_SA_STEPS')} "
+                  f"ranker={'on' if self._rank else 'off'}")
 
     def _serial(self, n, area, b2b, p2b, pins, con, tp):
         return self._fallback.solve(n, area, b2b, p2b, pins, con, tp)
+
+    def _rank_score(self, feats, proxy):
+        names, w, mu, sd = self._rank
+        x = np.array([float(proxy)] + [float(feats[k]) for k in names[1:]])
+        return float(((x - mu) / sd) @ w)
+
+    def _pick(self, cands):
+        """cands: [(pos, proxy, feats)]；返回选中的 pos。"""
+        if not cands:
+            return None
+        if self._rank is None or any(c[2] is None for c in cands):
+            return min(cands, key=lambda c: float(c[1]))[0]
+        ok = [c for c in cands
+              if (c[2]["overlap"] + c[2]["area_viol"]
+                  + c[2]["dim_viol"]) <= 0]
+        if not ok:
+            ok = cands
+        rs = np.array([self._rank_score(c[2], c[1]) for c in ok])
+        ps = np.array([float(c[1]) for c in ok])
+        if len(ok) == 1:
+            return ok[0][0]
+        rz = (rs - rs.mean()) / (rs.std() if rs.std() > 1e-9 else 1.0)
+        pz = (ps - ps.mean()) / (ps.std() if ps.std() > 1e-9 else 1.0)
+        j = int(np.argmin(rz + ALPHA * pz))
+        return ok[j][0]
 
     def solve(self, block_count, area_targets, b2b_connectivity,
               p2b_connectivity, pins_pos, constraints,
@@ -87,21 +135,30 @@ class MyOptimizer(FloorplanOptimizer):
             self._d.DIAG_LAST_PROXY = None
             base_pos = self._serial(*args)
             base_proxy = getattr(self._d, "DIAG_LAST_PROXY", None)
+            s = {"n": n, "area": area_targets, "b2b": b2b_connectivity,
+                 "p2b": p2b_connectivity, "pins": pins_pos,
+                 "con": constraints, "tp": target_positions}
+            base_feats = None
+            if self._rank is not None and base_pos is not None:
+                try:
+                    base_feats = RF.candidate_features(s, base_pos)
+                except Exception:
+                    base_feats = None
             results = pending.get()
         except Exception as e:  # pragma: no cover
             if self.verbose:
                 print(f"[psample] pool map failed, fallback: {e}")
             return self._serial(*args)
 
-        best = None
+        cands = []
         if base_pos is not None and base_proxy is not None:
-            best = (float(base_proxy), base_pos)
-        for pos, proxy in results:
+            cands.append((base_pos, float(base_proxy), base_feats))
+        for pos, proxy, feats in results:
             if pos is None or proxy is None:
                 continue
-            if best is None or float(proxy) < best[0]:
-                best = (float(proxy), pos)
-        return best[1] if best is not None else self._serial(*args)
+            cands.append((pos, float(proxy), feats))
+        pick = self._pick(cands)
+        return pick if pick is not None else self._serial(*args)
 
     def __del__(self):
         pool = getattr(self, "_pool", None)

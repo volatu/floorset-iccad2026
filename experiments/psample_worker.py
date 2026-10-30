@@ -15,10 +15,12 @@ NOISE = {"c": None, "r": None}
 _OPT = None
 _MOD = None
 _ORIG = None
+_RF = None
+_USE_FEATS = False
 
 
 def init_worker():
-    global _OPT, _MOD, _ORIG
+    global _OPT, _MOD, _ORIG, _RF, _USE_FEATS
     if _OPT is not None:
         return
     import torch
@@ -26,8 +28,11 @@ def init_worker():
     os.environ["OMP_NUM_THREADS"] = "1"
     import diag_v2_new as d
     import my_optimizer as v1mod
+    import rank_features as rf
     d.DIAG_ENABLED = True
     _MOD = d
+    _RF = rf
+    _USE_FEATS = os.environ.get("FLOORSET_RANKER_OFF", "0") != "1"
     _ORIG = v1mod.predict
 
     def noisy_predict(area, con, b2b, p2b, pins):
@@ -55,4 +60,12 @@ def worker(task):
     proxy = getattr(_MOD, "DIAG_LAST_PROXY", None)
     NOISE["c"] = None
     NOISE["r"] = None
-    return pos, proxy
+    feats = None
+    if _USE_FEATS and pos is not None:
+        s = {"n": n, "area": area, "b2b": b2b, "p2b": p2b,
+             "pins": pins, "con": con, "tp": tp}
+        try:
+            feats = _RF.candidate_features(s, pos)
+        except Exception:
+            feats = None
+    return pos, proxy, feats
