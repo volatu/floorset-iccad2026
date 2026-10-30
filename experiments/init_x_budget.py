@@ -38,17 +38,21 @@ sys.path.insert(0, str(REPO / 'experiments'))
 import tune_eval as TE                                      # noqa: E402
 import budget_curve as BC                                   # noqa: E402
 
-ORACLE = {'center': None}
+ORACLE = {'center': None, 'logr': None}
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--scale', type=float, default=8.0)
-    ap.add_argument('--init', choices=['model', 'oracle_center', 'none'],
+    ap.add_argument('--init', choices=['model', 'oracle_center', 'oracle_shape',
+                                       'oracle_both', 'none'],
                     default='model')
     ap.add_argument('--manifest', default=str(TE.DEFAULT_MANIFEST))
     ap.add_argument('--outdir', default=str(TE.DEFAULT_OUTDIR))
     ap.add_argument('--limit-per-n', type=int, default=0)
+    ap.add_argument('--tag', help='结果文件名（默认 init_<variant>_k<scale>）')
+    ap.add_argument('--optimizer', default='my_optimizer_v2.py',
+                    help='相对 iccad2026contest/ 或仓库根的文件名')
     args = ap.parse_args()
 
     outdir = Path(args.outdir)
@@ -63,7 +67,11 @@ def main():
                 cnt[e['n']] = cnt.get(e['n'], 0) + 1
         entries = kept
 
-    opt, mod = TE.load_optimizer(str(REPO / 'iccad2026contest' / 'my_optimizer_v2.py'))
+    opt_path = Path(args.optimizer)
+    if not opt_path.is_absolute():
+        cand = REPO / 'iccad2026contest' / opt_path
+        opt_path = cand if cand.exists() else REPO / opt_path
+    opt, mod = TE.load_optimizer(str(opt_path))
     if args.scale != 1:
         mod.time = BC.FastClock(args.scale)
 
@@ -73,12 +81,16 @@ def main():
         v1mod.CKPT = Path('/nonexistent/disabled.pt')
         v1mod._MODEL_CACHE = {'net': None, 'tried': False}
         v1mod._load_model()                                  # 触发 fallback 缓存
-    elif args.init == 'oracle_center':
+    elif args.init in ('oracle_center', 'oracle_shape', 'oracle_both'):
         orig = v1mod.predict
 
         def oracle_predict(area, con, b2b, p2b, pins):
             c, r = orig(area, con, b2b, p2b, pins)
-            return ORACLE['center'], r
+            if args.init in ('oracle_center', 'oracle_both'):
+                c = ORACLE['center']
+            if args.init in ('oracle_shape', 'oracle_both'):
+                r = ORACLE['logr']
+            return c, r
 
         v1mod.predict = oracle_predict
 
@@ -88,6 +100,7 @@ def main():
     for i, e in enumerate(entries, 1):
         s = TE.load_sample(REPO, e['shard'], e['layout'])
         ORACLE['center'] = s['gt_center'].numpy()
+        ORACLE['logr'] = s['gt_logr'].numpy()
         r = TE.run_one(opt, s)
         r['key'] = f'{e["shard"]}#{e["layout"]}'
         r['n'] = e['n']
@@ -98,10 +111,11 @@ def main():
             print(f'  {i}/{len(entries)}  {el:.0f}s (eta '
                   f'{el / i * (len(entries) - i):.0f}s)', flush=True)
 
-    tag = f'init_{args.init}_k{args.scale:g}'
+    tag = args.tag or f'init_{args.init}_k{args.scale:g}'
     out = outdir / f'{tag}.json'
     out.write_text(json.dumps({'tag': tag, 'init': args.init,
-                               'clock_scale': args.scale, 'rows': rows}, indent=1))
+                               'clock_scale': args.scale,
+                               'n_samples': len(rows), 'rows': rows}, indent=1))
     c = BC.calibrate(rows)
     print(f'\n=== {tag} ===')
     print(f'  中位耗时 {c["t_med"]:.2f}s | R中位 {c["r_med"]:.2f} | '
