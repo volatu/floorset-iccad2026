@@ -331,10 +331,20 @@ class MyOptimizer(FloorplanOptimizer):
         center, logr = predict(area, con, b2b, p2b, pins)
         logr = np.asarray(logr, dtype=float).copy()
 
-        # MIB groups share one aspect ratio
+        # MIB groups share one aspect ratio.  If the group contains a
+        # fixed-shape/preplaced member, its hard target dims must be used as
+        # the shared shape: with equal member areas the soft members then
+        # reproduce exactly the same (w, h), removing the MIB violation that
+        # a model-predicted mean ratio would leave behind.
         for g in np.unique(mib[mib > 0]):
             m = mib == g
-            if m.sum() > 0:
+            hard = np.where(m & (fixed | pre))[0]
+            if len(hard):
+                j = int(hard[0])
+                tw, th = float(tp[j, 2]), float(tp[j, 3])
+                if tw > 0 and th > 0:
+                    logr[m] = math.log(tw / th)
+            elif m.sum() > 0:
                 logr[m] = float(np.mean(logr[m]))
 
         r = np.clip(np.exp(logr), 0.05, 20.0)
