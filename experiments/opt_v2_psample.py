@@ -31,6 +31,12 @@ sys.path.insert(0, str(_HERE))
 
 # 默认部署预算：A 轨实测 steps=100 与满预算质量持平；显式设置可覆盖。
 os.environ.setdefault("FLOORSET_SA_STEPS", "100")
+# 候选生成阶段不做终局修复（K 个候选各修一次太贵），改由 solve() 选出
+# 唯一胜者后调用 final_repair() 修复一次；显式设 "1" 可回退旧行为。
+os.environ.setdefault("FLOORSET_POST_RIBBON_REPAIR", "0")
+# 跨边桥接修复：官方 100 例 2.0926->2.0831、beta 1.4834->1.4778，
+# 全部桶持平或更好且 100/100 可行（配对 CI 含 0）；显式设 "0" 可关闭。
+os.environ.setdefault("FLOORSET_V2_BRIDGE_FINAL", "1")
 
 from iccad2026_evaluate import FloorplanOptimizer  # noqa: E402
 import psample_worker                                # noqa: E402
@@ -93,6 +99,10 @@ class MyOptimizer(FloorplanOptimizer):
     def _serial(self, n, area, b2b, p2b, pins, con, tp):
         return self._fallback.solve(n, area, b2b, p2b, pins, con, tp)
 
+    def _finish(self, pos, args):
+        """选出胜者后统一做一次终局 cluster 修复（见 final_repair）。"""
+        return self._fallback.final_repair(*args, positions=pos)
+
     def _rank_score(self, feats, proxy):
         names, w, mu, sd = self._rank
         x = np.array([float(proxy)] + [float(feats[k]) for k in names[1:]])
@@ -125,7 +135,7 @@ class MyOptimizer(FloorplanOptimizer):
         args = (n, area_targets, b2b_connectivity, p2b_connectivity,
                 pins_pos, constraints, target_positions)
         if self._pool is None:
-            return self._serial(*args)
+            return self._finish(self._serial(*args), args)
         tasks = [args + (1000 * n + k + 1, SIGMA, SIGMA_R)
                  for k in range(K_SAMPLES)]
         try:
@@ -148,7 +158,7 @@ class MyOptimizer(FloorplanOptimizer):
         except Exception as e:  # pragma: no cover
             if self.verbose:
                 print(f"[psample] pool map failed, fallback: {e}")
-            return self._serial(*args)
+            return self._finish(self._serial(*args), args)
 
         cands = []
         if base_pos is not None and base_proxy is not None:
@@ -158,7 +168,8 @@ class MyOptimizer(FloorplanOptimizer):
                 continue
             cands.append((pos, float(proxy), feats))
         pick = self._pick(cands)
-        return pick if pick is not None else self._serial(*args)
+        return self._finish(pick if pick is not None else self._serial(*args),
+                            args)
 
     def __del__(self):
         pool = getattr(self, "_pool", None)
