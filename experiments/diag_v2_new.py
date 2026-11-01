@@ -95,6 +95,10 @@ _SA_TRACE = os.environ.get("FLOORSET_SA_TRACE", "")
 # grouping 构造层修复开关（默认开启；设 "0" 可整体回退到修复前行为）
 # =========================================================================
 FLOORSET_GROUPING_REPAIR = os.environ.get("FLOORSET_GROUPING_REPAIR", "1")
+# 终局（ribbon 之后）修复开关。并行采样时置 "0"：候选生成阶段不修复，
+# 由包装器在选出唯一胜者后调用 final_repair() 修复一次，节省 K 倍开销。
+FLOORSET_POST_RIBBON_REPAIR = os.environ.get(
+    "FLOORSET_POST_RIBBON_REPAIR", "1")
 
 # =========================================================================
 # cluster 零间隙刚性单元开关（移植自 v3 的 _shelf_unit 机制；默认开启）。
@@ -457,6 +461,48 @@ class MyOptimizer(FloorplanOptimizer):
         return best
 
     # ------------------------------------------------------------------
+    def final_repair(self, block_count, area_targets, b2b_connectivity,
+                     p2b_connectivity, pins_pos, constraints,
+                     target_positions=None, positions=None):
+        """Post-selection cluster repair on already chosen positions.
+
+        Used by the parallel-sampling wrapper when candidate generation runs
+        with FLOORSET_POST_RIBBON_REPAIR=0: only the winning candidate is
+        repaired, so the K-fold repair cost disappears.  Returns the original
+        positions unless the repaired layout stays hard-feasible."""
+        if positions is None or FLOORSET_GROUPING_REPAIR != "1":
+            return positions
+        n = int(block_count)
+        try:
+            con = constraints[:n].detach().cpu().numpy().astype(float)
+            area = area_targets[:n].detach().cpu().numpy().astype(float)
+            tp = (target_positions[:n].detach().cpu().numpy().astype(float)
+                  if target_positions is not None else np.full((n, 4), -1.0))
+            x = np.array([p[0] for p in positions], dtype=float)
+            y = np.array([p[1] for p in positions], dtype=float)
+            w = np.array([p[2] for p in positions], dtype=float)
+            h = np.array([p[3] for p in positions], dtype=float)
+            clusters = [np.where(con[:, 3] == g)[0]
+                        for g in np.unique(con[:, 3][con[:, 3] > 0])]
+            pre = con[:, 1] != 0
+            fixed = con[:, 0] != 0
+            tp_t = (target_positions if target_positions is not None
+                    else torch.full((n, 4), -1.0))
+            for _ in range(2):
+                if not self._repair_grouping(
+                        x, y, w, h, clusters, pre, constraints, area_targets,
+                        b2b_connectivity, p2b_connectivity, pins_pos, tp_t,
+                        bridge=(FLOORSET_V2_BRIDGE_FINAL == "1")):
+                    break
+            cand = [(float(x[i]), float(y[i]), float(w[i]), float(h[i]))
+                    for i in range(n)]
+            if self._feasible(cand, area, con, tp, fixed, pre):
+                return cand
+        except Exception:
+            pass
+        return positions
+
+    # ------------------------------------------------------------------
     def _polish(self, n, area_targets, b2b, p2b, pins_t, constraints, tp_t,
                 base):
         global DIAG_LAST_PROXY
@@ -627,7 +673,7 @@ class MyOptimizer(FloorplanOptimizer):
             pass
 
         # ---------------- cluster component merge (greedy) ----------------
-        x, y, w, h = self._merge_clusters(x, y, w, h, clusters, soft, n)
+        x, y, w, h = self._merge_clusters(x, y, w, h, clusters, pre, n)
         cur = score(x, y, w, h)
         if cur < best_score:
             best_score = cur
@@ -984,6 +1030,21 @@ class MyOptimizer(FloorplanOptimizer):
                         bx, by = lx, ly
                         _gp = score(bx, by, bw_, bh)
                     else:
+                        break
+            except Exception:
+                pass
+        # ---- final constructive grouping pass (post-ribbon) ----
+        # ribbon 重排 boundary cluster 后可能重新拆散组内贴合；这里对最终
+        # 布局再做至多 2 轮受约束修复。内部已保证组内连通严格下降、
+        # boundary/mib 不升且 bbox 不变，故不与 proxy 比较直接采纳。
+        if FLOORSET_GROUPING_REPAIR == "1" and \
+                FLOORSET_POST_RIBBON_REPAIR == "1" and len(clusters):
+            try:
+                for _ in range(2):
+                    if not self._repair_grouping(
+                            bx, by, bw_, bh, clusters, pre,
+                            constraints, area_targets, b2b, p2b, pins_t, tp_t,
+                            bridge=(FLOORSET_V2_BRIDGE_FINAL == "1")):
                         break
             except Exception:
                 pass
@@ -1878,8 +1939,11 @@ class MyOptimizer(FloorplanOptimizer):
                 y[j] -= ddy
 
     @staticmethod
-    def _merge_clusters(x, y, w, h, clusters, soft, n):
-        """Greedily translate cluster components toward their cluster centroid."""
+    def _merge_clusters(x, y, w, h, clusters, pre, n):
+        """Greedily translate cluster components toward their cluster centroid.
+        Components containing a preplaced block are position-locked and never
+        translated (doing so violates a hard constraint and forces the final
+        feasibility fallback, which shatters clusters)."""
         for tgt in clusters:
             if len(tgt) < 2:
                 continue
@@ -1896,6 +1960,8 @@ class MyOptimizer(FloorplanOptimizer):
                 progressed = False
                 for c in order[1:]:
                     moved = [int(tgt[k]) for k in comps[c]]
+                    if any(pre[j] for j in moved):
+                        continue
                     mx = (x[moved] + w[moved] / 2).mean()
                     my = (y[moved] + h[moved] / 2).mean()
                     dx, dy = cx - mx, cy - my
@@ -2018,7 +2084,8 @@ class MyOptimizer(FloorplanOptimizer):
     def _connect_cluster(self, mem, x, y, w, h, fixed, bc, bbox):
         """Make one disconnected cluster edge-connected by keeping a seed
         component in place and rigidly attaching the other components to it.
-        Members flagged `fixed` (hard-fixed or preplaced) are never moved.
+        Members flagged `fixed` (preplaced) are never moved; hard-fixed blocks
+        only lock dimensions and may translate with their component.
         Returns True if at least one component was attached."""
         rect = np.stack([x, y, w, h], 1)[mem]
         comps = MyOptimizer._comp_groups(rect)
@@ -2051,7 +2118,7 @@ class MyOptimizer(FloorplanOptimizer):
         return moved
 
     def _connect_cluster_bridge(self, mem, x, y, w, h, fixed, bc, bbox):
-        """跨边增强版 cluster 连通：把组件分成「锚」(含 fixed 或 boundary
+        """跨边增强版 cluster 连通：把组件分成「锚」(含 preplaced 或 boundary
         成员, 只能沿自身边滑动) 与「自由」(无约束, 可任意移动)；先让自由
         组件相互桥接 / 贴到锚上把连通片撑大, 再尝试把锚沿边滑贴上来 ——
         这样 left 边锚与 bottom 边锚可通过内部自由成员组成的 L 形桥连成
@@ -2112,6 +2179,8 @@ class MyOptimizer(FloorplanOptimizer):
             for uj, v in enumerate(unions):
                 if uj == ui or not any(fixed[i] or bc[i] != 0 for i in v):
                     continue
+                if any(fixed[i] for i in v):
+                    continue  # preplaced 成员不可移动
                 if self._attach_comp(list(v), list(u), x, y, w, h, bbox, bc):
                     unions[ui] = list(u) + list(v)
                     unions[uj] = []
@@ -2127,10 +2196,11 @@ class MyOptimizer(FloorplanOptimizer):
     def _repair_grouping(self, x, y, w, h, clusters, pre, con_t, area_t,
                          b2b_t, p2b_t, pins_t, tp_t, bridge=False):
         """Constructive grouping fix: rebuild each disconnected cluster by
-        rigidly attaching its components to a seed component (unchanged w,h),
-        never moving hard-fixed / preplaced blocks.  Accept a cluster only if
-        the official grouping violations strictly drop while boundary+mib do
-        not rise.
+        rigidly attaching its components to a seed component (unchanged w,h).
+        Only preplaced blocks are position-locked; hard-fixed blocks only
+        lock dimensions and may be translated as part of a component.
+        Accept a cluster only if official grouping violations strictly drop
+        while boundary+mib do not rise.
 
         x, y are modified in place; w, h untouched.  Returns #accepted."""
         if FLOORSET_GROUPING_REPAIR != "1":
@@ -2139,8 +2209,7 @@ class MyOptimizer(FloorplanOptimizer):
         targets = [m for m in clusters if len(m) >= 2]
         if not targets:
             return 0
-        fixed = np.array([bool(con_t[i, 0] != 0 or con_t[i, 1] != 0)
-                          for i in range(n)])
+        fixed = np.array([bool(con_t[i, 1] != 0) for i in range(n)])
         bc = np.array([int(con_t[i, 4]) for i in range(n)])
         bbox = (float(x.min()), float(y.min()),
                 float((x + w).max()), float((y + h).max()))
