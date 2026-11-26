@@ -444,6 +444,127 @@ class TestMyDiTOptimizerAndValidate(unittest.TestCase):
         self.assertEqual(m.area_violations, 0)
         self.assertEqual(m.dimension_violations, 0)
 
+    def test_d4_tta_inverse_roundtrip_all_8_ops(self) -> None:
+        from dit_flow.data import build_problem_item
+        from dit_flow.geometry import Frame, apply_d4_to_sample, norm_boxes_to_real_xywh, state_to_norm_boxes
+        from iccad2026contest.my_optimizer_dit import apply_d4_norm_boxes, inv_d4_norm_boxes
+
+        torch.manual_seed(7)
+        boxes = torch.randn(16, 4, dtype=torch.float32)
+        boxes[:, 2:] = boxes[:, 2:].abs() + 0.1
+        for op in range(8):
+            rt = inv_d4_norm_boxes(apply_d4_norm_boxes(boxes, op), op)
+            max_err = float((rt - boxes).abs().max().item())
+            self.assertLess(max_err, 1e-5, f"D4 roundtrip failed for op={op}, max_err={max_err}")
+
+        # Verify preplaced blocks stay at exact (tx, ty, tw, th) through D4 + inverse D4 on a real case
+        ds = FloorplanDatasetLiteTest(str(_REPO_ROOT))
+        ev = ContestEvaluator(str(_REPO_ROOT), verbose=False)
+        sample = ds[99]
+        area_t, b2b, p2b, pins, con = sample["input"]
+        bc = int((area_t != -1).sum().item())
+        _, gt_pos = ev._extract_baseline(99, sample["label"], b2b, p2b, pins, bc)
+        opt_target = torch.full((bc, 4), -1.0)
+        for i in range(bc):
+            if con[i, 1] != 0:
+                opt_target[i] = torch.tensor(gt_pos[i])
+            elif con[i, 0] != 0:
+                opt_target[i, 2:] = torch.tensor(gt_pos[i][2:])
+
+        base_item = build_problem_item(
+            area=area_t[:bc], con=con[:bc], b2b=b2b, p2b=p2b, pins=pins,
+            target_pos=opt_target, fp_sol_whxy=None, d4_op=0,
+        )
+        base_frame = Frame.from_tensor(base_item["frame_params"])
+        prep_idx = torch.where(base_item["is_preplaced"])[0]
+        self.assertGreater(prep_idx.numel(), 0)
+
+        for op in range(8):
+            it = base_item if op == 0 else apply_d4_to_sample(base_item, op)
+            x_state = torch.cat([it["fixed_xy_norm"], it["fixed_log_r"].unsqueeze(-1)], dim=-1)
+            mask = torch.ones(bc, dtype=torch.bool)
+            b_norm = state_to_norm_boxes(
+                x_state, it["eff_area_norm"], it["is_fixed_shape"], it["fixed_wh_norm"], mask
+            )
+            b_inv = inv_d4_norm_boxes(b_norm, op)
+            real_xywh = norm_boxes_to_real_xywh(b_inv, base_frame)
+            for idx_p in prep_idx.tolist():
+                err = float((real_xywh[idx_p] - opt_target[idx_p]).abs().max().item())
+                self.assertLess(err, 1e-4, f"Preplaced mismatch at op={op}, idx={idx_p}, err={err}")
+
+    def test_sa_targeted_moves_improve_and_fast_on_n120(self) -> None:
+        # 1. Synthetic cluster + boundary + bbox-outlier repair test
+        # Block 0 (cluster 1) at (0,0), Block 1 (movable, non-cluster, Left-edge) at (10,0),
+        # Block 2 (cluster 1, disconnected) at (30,0), Block 3 (Left-boundary, unsatisfied) at (20,0).
+        area = np.array([100.0, 100.0, 100.0, 100.0], dtype=np.float64)
+        con = np.array(
+            [
+                [0, 0, 0, 1, 0],  # cluster 1
+                [0, 0, 0, 0, 0],  # free block on Left edge
+                [0, 0, 0, 1, 0],  # cluster 1 (disconnected outlier)
+                [0, 0, 0, 0, 1],  # Left boundary (unsatisfied)
+            ],
+            dtype=np.float64,
+        )
+        pos0 = np.array(
+            [
+                [10.0, 0.0, 10.0, 10.0],
+                [0.0, 0.0, 10.0, 10.0],
+                [40.0, 20.0, 10.0, 10.0],
+                [20.0, 0.0, 10.0, 10.0],
+            ],
+            dtype=np.float64,
+        )
+        b2b = np.empty((0, 3), dtype=np.float64)
+        p2b = np.empty((0, 3), dtype=np.float64)
+        pins = np.empty((0, 2), dtype=np.float64)
+        before = fast_eval_proxy(pos0, area, con, b2b, p2b, pins, hpwl_ref=100.0, area_ref=400.0, unclamped=True)
+        self.assertEqual(before["grouping_viol"], 1)
+        self.assertEqual(before["boundary_viol"], 1)
+
+        ref = refine_layout_sa(
+            pos0, area, con, b2b, p2b, pins,
+            sa_steps=80, hpwl_ref=100.0, area_ref=400.0, rng=np.random.default_rng(42),
+        )
+        after = fast_eval_proxy(
+            np.asarray(ref, dtype=np.float64), area, con, b2b, p2b, pins,
+            hpwl_ref=100.0, area_ref=400.0, unclamped=True,
+        )
+        self.assertTrue(after["is_feasible"])
+        self.assertEqual(after["grouping_viol"], 0)
+        self.assertEqual(after["boundary_viol"], 0)
+        self.assertLess(after["bbox_area"], before["bbox_area"])
+
+        # 2. Speed test: sa=200 on N=120 must be < 0.25s (target < 0.15s)
+        ds = FloorplanDatasetLiteTest(str(_REPO_ROOT))
+        ev = ContestEvaluator(str(_REPO_ROOT), verbose=False)
+        sample = ds[99]
+        area_t, b2b_t, p2b_t, pins_t, con_t = sample["input"]
+        bc = int((area_t != -1).sum().item())
+        baseline, gt_pos = ev._extract_baseline(99, sample["label"], b2b_t, p2b_t, pins_t, bc)
+        opt_target = np.full((bc, 4), -1.0, dtype=np.float64)
+        for i in range(bc):
+            if con_t[i, 1] != 0:
+                opt_target[i] = gt_pos[i]
+            elif con_t[i, 0] != 0:
+                opt_target[i, 2:] = gt_pos[i][2:]
+
+        t0 = time.perf_counter()
+        ref99 = refine_layout_sa(
+            np.asarray(gt_pos, dtype=np.float64),
+            area_t[:bc], con_t[:bc], b2b_t, p2b_t, pins_t,
+            target_pos=opt_target, sa_steps=200,
+            hpwl_ref=baseline["hpwl_baseline"], area_ref=baseline["area_baseline"],
+            rng=np.random.default_rng(7),
+        )
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 0.25, f"refine_layout_sa(sa=200, N=120) took {elapsed:.3f}s")
+        m99 = evaluate_solution(
+            {"positions": ref99, "runtime": 1.0},
+            baseline, con_t, b2b_t, p2b_t, pins_t, area_t, gt_pos, median_runtime=1.0,
+        )
+        self.assertTrue(m99.is_feasible)
+
     def test_official_validate_from_repo_root_and_contest_dir(self) -> None:
         py = str(_REPO_ROOT / ".venv" / "bin" / "python")
         env = os.environ.copy()

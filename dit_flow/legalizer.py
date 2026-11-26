@@ -1135,6 +1135,82 @@ def _extract_mib_free_groups(
     return mib_free_groups
 
 
+def _filter_non_overlapping(
+    cand_x: np.ndarray,
+    cand_y: np.ndarray,
+    wi: float,
+    hi: float,
+    ox: np.ndarray,
+    oy: np.ndarray,
+    ow: np.ndarray,
+    oh: np.ndarray,
+    tol: float = 1e-7,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Vectorized filter returning only `(cand_x, cand_y)` pairs with zero overlap against `o*`."""
+    if cand_x.size == 0:
+        return cand_x, cand_y
+    if ox.size == 0:
+        return cand_x, cand_y
+    ovx = np.minimum(cand_x[:, None] + wi, (ox + ow)[None, :]) - np.maximum(
+        cand_x[:, None], ox[None, :]
+    )
+    ovy = np.minimum(cand_y[:, None] + hi, (oy + oh)[None, :]) - np.maximum(
+        cand_y[:, None], oy[None, :]
+    )
+    valid = ~np.any((ovx > tol) & (ovy > tol), axis=1)
+    return cand_x[valid], cand_y[valid]
+
+
+def _find_swap_partner_slot(
+    vw: float,
+    vh: float,
+    ux: float,
+    uy: float,
+    uw: float,
+    uh: float,
+    ox: np.ndarray,
+    oy: np.ndarray,
+    ow: np.ndarray,
+    oh: np.ndarray,
+    tol: float = 1e-7,
+) -> Optional[Tuple[float, float]]:
+    """Find a non-overlapping placement for block `v (vw, vh)` near `u`'s vacated slot."""
+    ucx = ux + 0.5 * uw
+    ucy = uy + 0.5 * uh
+    cxs = [
+        ucx - 0.5 * vw,
+        ux,
+        ux + uw - vw,
+        ux,
+        ux + uw - vw,
+    ]
+    cys = [
+        ucy - 0.5 * vh,
+        uy,
+        uy + uh - vh,
+        uy + uh - vh,
+        uy,
+    ]
+
+    if ox.size > 0:
+        dists = np.abs((ox + 0.5 * ow) - ucx) + np.abs((oy + 0.5 * oh) - ucy)
+        k_nbr = min(4, ox.size)
+        nbr_idx = np.argpartition(dists, k_nbr - 1)[:k_nbr] if ox.size > k_nbr else np.arange(ox.size)
+        for ni in nbr_idx:
+            nx_o, ny_o, nw_o, nh_o = float(ox[ni]), float(oy[ni]), float(ow[ni]), float(oh[ni])
+            cxs.extend([nx_o + nw_o, nx_o - vw, nx_o, nx_o])
+            cys.extend([uy, uy, ny_o + nh_o, ny_o - vh])
+
+    cx_arr = np.asarray(cxs, dtype=np.float64)
+    cy_arr = np.asarray(cys, dtype=np.float64)
+    vx, vy = _filter_non_overlapping(cx_arr, cy_arr, vw, vh, ox, oy, ow, oh, tol=tol)
+    if vx.size == 0:
+        return None
+    d = np.abs(vx + 0.5 * vw - ucx) + np.abs(vy + 0.5 * vh - ucy)
+    best = int(np.argmin(d))
+    return float(vx[best]), float(vy[best])
+
+
 def _stage_e_sa(
     pos: np.ndarray,
     ev: _PreparedEvaluator,
@@ -1147,7 +1223,14 @@ def _stage_e_sa(
     sa_steps: int,
     rng: np.random.Generator,
 ) -> np.ndarray:
-    """Stage E: Lightweight pure-local SA refinement on unclamped proxy preserving feasibility."""
+    """Stage E: Targeted repair + local SA refinement on unclamped proxy preserving feasibility.
+
+    Combines:
+      1. Targeted Cluster Repair (zero-gap positive-edge-touch pockets + 1-swap with touching block)
+      2. Targeted Boundary Repair (edge-block 1-swap + outer-bbox outlier slide/relocate + flush snap)
+      3. Targeted BBox-Shrink (relocate outer-edge outliers into tight interior pockets, optional 90-deg flip)
+      4. Smart local pocket shift, size-matched swap, and soft/MIB aspect-ratio tweak.
+    """
     n = pos.shape[0]
     movable = np.flatnonzero(~is_preplaced)
     if sa_steps <= 0 or n == 0 or movable.size == 0:
@@ -1156,54 +1239,547 @@ def _stage_e_sa(
     clust_col = con_n[:, 3].astype(np.int64)
     bound_col = con_n[:, 4].astype(np.int64)
     soft_movable = np.flatnonzero((~is_preplaced) & (~is_fixed_shape) & (mib_col == 0))
-    constrained_movable = np.flatnonzero((~is_preplaced) & ((clust_col > 0) | (bound_col > 0)))
+    has_clusters = len(ev.clust_groups) > 0
+    has_boundaries = ev.bound_indices.size > 0
+
+    # Precompute b2b/p2b adjacency for fast wirelength-guided shifts
+    b2b_nbrs: List[List[Tuple[int, float]]] = [[] for _ in range(n)]
+    for u, v, wt in zip(ev.b_i.tolist(), ev.b_j.tolist(), ev.b_w.tolist()):
+        if u != v:
+            b2b_nbrs[u].append((v, wt))
+            b2b_nbrs[v].append((u, wt))
+    p2b_nbrs: List[List[Tuple[float, float, float]]] = [[] for _ in range(n)]
+    for blk, xpin, ypin, wt in zip(ev.p_b.tolist(), ev.px.tolist(), ev.py.tolist(), ev.p_w.tolist()):
+        p2b_nbrs[blk].append((xpin, ypin, wt))
 
     cur_eval = ev.eval(pos, check_ov=False, check_dims=False)
     cur_raw = cur_eval["raw_cost"]
     best_pos = pos.copy()
     best_raw = cur_raw
 
-    t_start = 0.04
+    t_start = 0.03
     t_end = 1e-4
+
+    def _accept_or_revert(new_eval: Dict[str, float], temp: float) -> bool:
+        nonlocal cur_raw, cur_eval, best_raw, best_pos
+        delta = new_eval["raw_cost"] - cur_raw
+        if delta <= 0.0 or float(rng.random()) < math.exp(-delta / max(temp, 1e-12)):
+            cur_raw = new_eval["raw_cost"]
+            cur_eval = new_eval
+            if cur_raw < best_raw:
+                best_raw = cur_raw
+                best_pos = pos.copy()
+            return True
+        return False
+
+    def _try_cluster_repair(temp: float) -> bool:
+        # Find disconnected clusters
+        disconn: List[Tuple[np.ndarray, List[List[int]]]] = []
+        for grp_idx in ev.clust_groups:
+            comps = _count_group_components(pos[:, 0], pos[:, 1], pos[:, 2], pos[:, 3], grp_idx)
+            if len(comps) > 1:
+                disconn.append((grp_idx, comps))
+        if not disconn:
+            return False
+
+        _, comps = disconn[int(rng.integers(0, len(disconn)))]
+        comps.sort(key=len, reverse=True)
+        anchor = comps[0]
+        mov_sat = [u for comp in comps[1:] for u in comp if not is_preplaced[u]]
+        if not mov_sat:
+            return False
+
+        u = mov_sat[int(rng.integers(0, len(mov_sat)))]
+        ux, uy, wu, hu = float(pos[u, 0]), float(pos[u, 1]), float(pos[u, 2]), float(pos[u, 3])
+        cid_u = int(clust_col[u])
+
+        other_u = np.ones(n, dtype=bool)
+        other_u[u] = False
+        ox, oy, ow, oh = pos[other_u, 0], pos[other_u, 1], pos[other_u, 2], pos[other_u, 3]
+
+        # (a) Exact zero-gap positive-edge-touch pockets around anchor component
+        anchor_sorted = sorted(
+            anchor,
+            key=lambda a: abs((pos[a, 0] + 0.5 * pos[a, 2]) - (ux + 0.5 * wu))
+            + abs((pos[a, 1] + 0.5 * pos[a, 3]) - (uy + 0.5 * hu)),
+        )
+        picked_anchors = anchor_sorted[:4]
+        if len(anchor_sorted) > 4:
+            extra = anchor_sorted[4:]
+            picked_anchors.append(extra[int(rng.integers(0, len(extra)))])
+
+        cxs: List[float] = []
+        cys: List[float] = []
+        for a in picked_anchors:
+            xa, ya, wa, ha = float(pos[a, 0]), float(pos[a, 1]), float(pos[a, 2]), float(pos[a, 3])
+            min_ey = min(1e-2, 0.25 * min(hu, ha))
+            min_ex = min(1e-2, 0.25 * min(wu, wa))
+            y_lo, y_hi = ya - hu + min_ey, ya + ha - min_ey
+            x_lo, x_hi = xa - wu + min_ex, xa + wa - min_ex
+            y_cl = float(np.clip(uy, y_lo, y_hi)) if y_lo <= y_hi else ya
+            x_cl = float(np.clip(ux, x_lo, x_hi)) if x_lo <= x_hi else xa
+            # Flush-aligned abutments first so ties never pick 0.01-overhangs
+            cxs.extend([xa - wu, xa - wu, xa - wu, xa + wa, xa + wa, xa + wa,
+                        xa, xa + wa - wu, x_cl, xa, xa + wa - wu, x_cl])
+            cys.extend([ya, ya + ha - hu, y_cl, ya, ya + ha - hu, y_cl,
+                        ya - hu, ya - hu, ya - hu, ya + ha, ya + ha, ya + ha])
+
+        vx, vy = _filter_non_overlapping(
+            np.asarray(cxs, dtype=np.float64), np.asarray(cys, dtype=np.float64),
+            wu, hu, ox, oy, ow, oh, tol=1e-7,
+        )
+        if vx.size > 0:
+            # Evaluate up to 6 best pockets balancing bbox compactness and proximity
+            obb_xmin = float(np.min(ox))
+            obb_ymin = float(np.min(oy))
+            obb_xmax = float(np.max(ox + ow))
+            obb_ymax = float(np.max(oy + oh))
+            n_bb = (np.maximum(obb_xmax, vx + wu) - np.minimum(obb_xmin, vx)) * (
+                np.maximum(obb_ymax, vy + hu) - np.minimum(obb_ymin, vy)
+            )
+            bb_norm = n_bb / max(cur_eval["bbox_area"], 1e-6)
+            sc_p = max(math.sqrt(max(cur_eval["bbox_area"], 1.0)), 1.0)
+            d_p = (np.abs(vx - ux) + np.abs(vy - uy)) / sc_p
+            order = np.argsort(bb_norm + 0.25 * d_p)[:6]
+            best_c = None
+            best_ev_c = None
+            for k_i in order:
+                pos[u, 0] = float(vx[k_i])
+                pos[u, 1] = float(vy[k_i])
+                ev_c = ev.eval(pos, check_ov=False, check_dims=False)
+                if best_ev_c is None or ev_c["raw_cost"] < best_ev_c["raw_cost"]:
+                    best_ev_c = ev_c
+                    best_c = (float(vx[k_i]), float(vy[k_i]))
+            if best_c is not None and best_ev_c is not None:
+                pos[u, 0], pos[u, 1] = best_c
+                if _accept_or_revert(best_ev_c, temp):
+                    return True
+            pos[u, 0], pos[u, 1] = ux, uy
+
+        # (b) 1-Swap with a movable non-cluster block v touching the anchor component
+        ax = pos[anchor, 0]
+        ay = pos[anchor, 1]
+        aw = pos[anchor, 2]
+        ah = pos[anchor, 3]
+        non_clust = np.flatnonzero((~is_preplaced) & (clust_col != cid_u))
+        if non_clust.size == 0:
+            return False
+
+        ncx = pos[non_clust, 0]
+        ncy = pos[non_clust, 1]
+        ncw = pos[non_clust, 2]
+        nch = pos[non_clust, 3]
+        dxm = np.maximum(ncx[:, None], ax[None, :]) - np.minimum((ncx + ncw)[:, None], (ax + aw)[None, :])
+        dym = np.maximum(ncy[:, None], ay[None, :]) - np.minimum((ncy + nch)[:, None], (ay + ah)[None, :])
+        gap_m = np.maximum(0.0, dxm) + np.maximum(0.0, dym)
+        min_gap = np.min(gap_m, axis=1)
+        scale_t = max(math.sqrt(max(cur_eval["bbox_area"], 1.0) / max(n, 1)), 1e-2) * 0.25
+        touch_mask = min_gap <= scale_t
+        if not np.any(touch_mask):
+            return False
+
+        cand_vs = non_clust[touch_mask]
+        cand_gaps = min_gap[touch_mask]
+        size_diff = np.abs(pos[cand_vs, 2] - wu) + np.abs(pos[cand_vs, 3] - hu)
+        v_order = np.argsort(size_diff + 2.0 * cand_gaps)[:4]
+        anchor_best_idx = np.argmin(gap_m[touch_mask], axis=1)
+
+        old_u = pos[u].copy()
+        for vo in v_order:
+            v = int(cand_vs[vo])
+            old_v = pos[v].copy()
+            xv, yv, wv, hv = float(old_v[0]), float(old_v[1]), float(old_v[2]), float(old_v[3])
+            a_idx = anchor[int(anchor_best_idx[vo])]
+            xa, ya, wa, ha = float(pos[a_idx, 0]), float(pos[a_idx, 1]), float(pos[a_idx, 2]), float(pos[a_idx, 3])
+
+            other_uv = np.ones(n, dtype=bool)
+            other_uv[u] = False
+            other_uv[v] = False
+            ox_uv, oy_uv = pos[other_uv, 0], pos[other_uv, 1]
+            ow_uv, oh_uv = pos[other_uv, 2], pos[other_uv, 3]
+
+            # Candidate placements for u at v's vacated spot, including flush against anchor a
+            min_ey = min(1e-2, 0.25 * min(hu, ha))
+            min_ex = min(1e-2, 0.25 * min(wu, wa))
+            y_cl = float(np.clip(yv, ya - hu + min_ey, ya + ha - min_ey)) if (ya - hu + min_ey <= ya + ha - min_ey) else ya
+            x_cl = float(np.clip(xv, xa - wu + min_ex, xa + wa - min_ex)) if (xa - wu + min_ex <= xa + wa - min_ex) else xa
+            u_cxs = np.array([
+                xv, xv + wv - wu, xv + 0.5 * (wv - wu),
+                xa - wu, xa + wa, x_cl, x_cl,
+            ], dtype=np.float64)
+            u_cys = np.array([
+                yv, yv + hv - hu, yv + 0.5 * (hv - hu),
+                y_cl, y_cl, ya - hu, ya + ha,
+            ], dtype=np.float64)
+            uvx, uvy = _filter_non_overlapping(u_cxs, u_cys, wu, hu, ox_uv, oy_uv, ow_uv, oh_uv, tol=1e-7)
+            if uvx.size == 0:
+                continue
+
+            # Prefer candidate that actually touches anchor a
+            dx_a = np.maximum(uvx, xa) - np.minimum(uvx + wu, xa + wa)
+            dy_a = np.maximum(uvy, ya) - np.minimum(uvy + hu, ya + ha)
+            touches_a = ((dx_a <= 1e-9) & (dy_a < -1e-6)) | ((dy_a <= 1e-9) & (dx_a < -1e-6))
+            d_v = np.abs(uvx - xv) + np.abs(uvy - yv) - np.where(touches_a, 1e6, 0.0)
+            best_uk = int(np.argmin(d_v))
+            pos[u, 0] = float(uvx[best_uk])
+            pos[u, 1] = float(uvy[best_uk])
+
+            # Place v near u's vacated slot checking against all blocks except v (including new u)
+            other_v = np.ones(n, dtype=bool)
+            other_v[v] = False
+            v_slot = _find_swap_partner_slot(
+                wv, hv, ux, uy, wu, hu,
+                pos[other_v, 0], pos[other_v, 1], pos[other_v, 2], pos[other_v, 3], tol=1e-7,
+            )
+            if v_slot is None:
+                pos[u] = old_u
+                continue
+
+            pos[v, 0], pos[v, 1] = v_slot
+            ev_s = ev.eval(pos, check_ov=False, check_dims=False)
+            if _accept_or_revert(ev_s, temp):
+                return True
+            pos[u] = old_u
+            pos[v] = old_v
+
+        return False
+
+    def _try_boundary_repair(temp: float) -> bool:
+        eps = 1e-6
+        x_min_bb = float(np.min(pos[:, 0]))
+        y_min_bb = float(np.min(pos[:, 1]))
+        x_max_bb = float(np.max(pos[:, 0] + pos[:, 2]))
+        y_max_bb = float(np.max(pos[:, 1] + pos[:, 3]))
+
+        unsat: List[int] = []
+        for idx, code in zip(ev.bound_indices, ev.bound_codes):
+            if is_preplaced[idx]:
+                continue
+            c = int(code)
+            xi, yi, wi, hi = pos[idx]
+            if (
+                ((c & 1) and abs(xi - x_min_bb) >= eps)
+                or ((c & 2) and abs(xi + wi - x_max_bb) >= eps)
+                or ((c & 4) and abs(yi + hi - y_max_bb) >= eps)
+                or ((c & 8) and abs(yi - y_min_bb) >= eps)
+            ):
+                unsat.append(int(idx))
+        if not unsat:
+            return False
+
+        u = unsat[int(rng.integers(0, len(unsat)))]
+        code = int(bound_col[u])
+        ux, uy, wu, hu = float(pos[u, 0]), float(pos[u, 1]), float(pos[u, 2]), float(pos[u, 3])
+
+        # (a) Swap u with a movable non-boundary block v currently sitting on u's required bbox edge
+        req_mask = np.zeros(n, dtype=bool)
+        if (code & 1) and abs(ux - x_min_bb) >= eps:
+            req_mask |= (np.abs(pos[:, 0] - x_min_bb) < 1e-5) & ((bound_col & 1) == 0)
+        if (code & 2) and abs(ux + wu - x_max_bb) >= eps:
+            req_mask |= (np.abs(pos[:, 0] + pos[:, 2] - x_max_bb) < 1e-5) & ((bound_col & 2) == 0)
+        if (code & 4) and abs(uy + hu - y_max_bb) >= eps:
+            req_mask |= (np.abs(pos[:, 1] + pos[:, 3] - y_max_bb) < 1e-5) & ((bound_col & 4) == 0)
+        if (code & 8) and abs(uy - y_min_bb) >= eps:
+            req_mask |= (np.abs(pos[:, 1] - y_min_bb) < 1e-5) & ((bound_col & 8) == 0)
+        req_mask &= ~is_preplaced
+        req_mask[u] = False
+        edge_vs = np.flatnonzero(req_mask)
+
+        old_u = pos[u].copy()
+        if edge_vs.size > 0:
+            size_diff = np.abs(pos[edge_vs, 2] - wu) + np.abs(pos[edge_vs, 3] - hu)
+            for v in edge_vs[np.argsort(size_diff)[:4]]:
+                v = int(v)
+                old_v = pos[v].copy()
+                xv, yv, wv, hv = float(old_v[0]), float(old_v[1]), float(old_v[2]), float(old_v[3])
+
+                other_uv = np.ones(n, dtype=bool)
+                other_uv[u] = False
+                other_uv[v] = False
+                ox_uv, oy_uv = pos[other_uv, 0], pos[other_uv, 1]
+                ow_uv, oh_uv = pos[other_uv, 2], pos[other_uv, 3]
+
+                # Snap u flush to its required bbox edge(s) at v's coordinate along the free axis
+                if code & 1:
+                    u_xs = [x_min_bb]
+                elif code & 2:
+                    u_xs = [x_max_bb - wu]
+                else:
+                    u_xs = [xv, xv + wv - wu, xv + 0.5 * (wv - wu)]
+
+                if code & 4:
+                    u_ys = [y_max_bb - hu]
+                elif code & 8:
+                    u_ys = [y_min_bb]
+                else:
+                    u_ys = [yv, yv + hv - hu, yv + 0.5 * (hv - hu)]
+
+                ux_grid = np.array([cx_v for cx_v in u_xs for _ in u_ys], dtype=np.float64)
+                uy_grid = np.array([cy_v for _ in u_xs for cy_v in u_ys], dtype=np.float64)
+                uvx, uvy = _filter_non_overlapping(ux_grid, uy_grid, wu, hu, ox_uv, oy_uv, ow_uv, oh_uv, tol=1e-7)
+                if uvx.size == 0:
+                    continue
+
+                pos[u, 0] = float(uvx[0])
+                pos[u, 1] = float(uvy[0])
+                other_v = np.ones(n, dtype=bool)
+                other_v[v] = False
+                v_slot = _find_swap_partner_slot(
+                    wv, hv, ux, uy, wu, hu,
+                    pos[other_v, 0], pos[other_v, 1], pos[other_v, 2], pos[other_v, 3], tol=1e-7,
+                )
+                if v_slot is None:
+                    pos[u] = old_u
+                    continue
+
+                pos[v, 0], pos[v, 1] = v_slot
+                ev_s = ev.eval(pos, check_ov=False, check_dims=False)
+                if _accept_or_revert(ev_s, temp):
+                    return True
+                pos[u] = old_u
+                pos[v] = old_v
+
+            # (b) Slide/relocate an outer-bbox outlier v inward so bbox edge shrinks toward u
+            v = int(edge_vs[int(rng.integers(0, edge_vs.size))])
+            old_vx, old_vy, wv, hv = float(pos[v, 0]), float(pos[v, 1]), float(pos[v, 2]), float(pos[v, 3])
+            other_v = np.ones(n, dtype=bool)
+            other_v[v] = False
+            ox_v, oy_v = pos[other_v, 0], pos[other_v, 1]
+            ow_v, oh_v = pos[other_v, 2], pos[other_v, 3]
+            obb_xmin = float(np.min(ox_v))
+            obb_ymin = float(np.min(oy_v))
+            obb_xmax = float(np.max(ox_v + ow_v))
+            obb_ymax = float(np.max(oy_v + oh_v))
+
+            cent_x = 0.5 * (obb_xmin + obb_xmax)
+            cent_y = 0.5 * (obb_ymin + obb_ymax)
+            nx = _slide_inward_axis(pos, v, cent_x, cent_y, axis=0) if (code & 3) else old_vx
+            ny = _slide_inward_axis(pos, v, cent_x, cent_y, axis=1) if (code & 12) else old_vy
+            if (abs(nx - old_vx) > 1e-5 or abs(ny - old_vy) > 1e-5) and not _block_overlaps_any(
+                nx, ny, wv, hv, ox_v, oy_v, ow_v, oh_v, tol=1e-7
+            ):
+                pos[v, 0], pos[v, 1] = nx, ny
+                ev_s = ev.eval(pos, check_ov=False, check_dims=False)
+                if _accept_or_revert(ev_s, temp):
+                    return True
+                pos[v, 0], pos[v, 1] = old_vx, old_vy
+
+            # If direct slide is blocked, try relocating outlier v into an interior pocket
+            m_ov = ox_v.size
+            samp = rng.choice(m_ov, size=min(10, m_ov), replace=False) if m_ov > 10 else np.arange(m_ov)
+            sx_v, sy_v, sw_v, sh_v = ox_v[samp], oy_v[samp], ow_v[samp], oh_v[samp]
+            cx_v = np.concatenate([sx_v + sw_v, sx_v - wv, sx_v, sx_v])
+            cy_v = np.concatenate([sy_v, sy_v, sy_v + sh_v, sy_v - hv])
+            inward_ok = np.ones(cx_v.size, dtype=bool)
+            if (code & 1) and abs(old_vx - x_min_bb) < 1e-5:
+                inward_ok &= cx_v > x_min_bb + 1e-4
+            if (code & 2) and abs(old_vx + wv - x_max_bb) < 1e-5:
+                inward_ok &= (cx_v + wv) < x_max_bb - 1e-4
+            if (code & 4) and abs(old_vy + hv - y_max_bb) < 1e-5:
+                inward_ok &= (cy_v + hv) < y_max_bb - 1e-4
+            if (code & 8) and abs(old_vy - y_min_bb) < 1e-5:
+                inward_ok &= cy_v > y_min_bb + 1e-4
+            if np.any(inward_ok):
+                vvx, vvy = _filter_non_overlapping(
+                    cx_v[inward_ok], cy_v[inward_ok], wv, hv, ox_v, oy_v, ow_v, oh_v, tol=1e-7
+                )
+                if vvx.size > 0:
+                    d_v = np.abs(vvx - old_vx) + np.abs(vvy - old_vy)
+                    best_k = int(np.argmin(d_v))
+                    pos[v, 0], pos[v, 1] = float(vvx[best_k]), float(vvy[best_k])
+                    ev_s = ev.eval(pos, check_ov=False, check_dims=False)
+                    if _accept_or_revert(ev_s, temp):
+                        return True
+                    pos[v, 0], pos[v, 1] = old_vx, old_vy
+
+        return False
+
+    def _try_bbox_shrink(temp: float) -> bool:
+        x_min_bb = float(np.min(pos[:, 0]))
+        y_min_bb = float(np.min(pos[:, 1]))
+        x_max_bb = float(np.max(pos[:, 0] + pos[:, 2]))
+        y_max_bb = float(np.max(pos[:, 1] + pos[:, 3]))
+        cur_bb = max((x_max_bb - x_min_bb) * (y_max_bb - y_min_bb), 1e-9)
+
+        # Find movable blocks on each bbox edge; prioritize edges with <= 2 blocks
+        single_cands: List[int] = []
+        all_cands: List[int] = []
+        edge_specs = [
+            (np.abs(pos[:, 0] - x_min_bb) < 1e-5, 1),
+            (np.abs(pos[:, 0] + pos[:, 2] - x_max_bb) < 1e-5, 2),
+            (np.abs(pos[:, 1] + pos[:, 3] - y_max_bb) < 1e-5, 4),
+            (np.abs(pos[:, 1] - y_min_bb) < 1e-5, 8),
+        ]
+        for on_e, bit in edge_specs:
+            e_all = np.flatnonzero(on_e)
+            if e_all.size == 0 or np.any(is_preplaced[e_all]):
+                continue
+            # Prefer edges without boundary-constrained blocks, or single-block overhangs
+            non_bnd_edge = not np.any((bound_col[e_all] & bit) != 0)
+            if e_all.size == 1 or (e_all.size == 2 and non_bnd_edge):
+                single_cands.extend(e_all.tolist())
+            if non_bnd_edge or e_all.size == 1:
+                all_cands.extend(e_all.tolist())
+
+        if not all_cands:
+            return False
+        if single_cands and float(rng.random()) < 0.75:
+            u = single_cands[int(rng.integers(0, len(single_cands)))]
+        else:
+            u = all_cands[int(rng.integers(0, len(all_cands)))]
+
+        old_row = pos[u].copy()
+        ux, uy, wu, hu = float(old_row[0]), float(old_row[1]), float(old_row[2]), float(old_row[3])
+        other = np.ones(n, dtype=bool)
+        other[u] = False
+        ox, oy, ow, oh = pos[other, 0], pos[other, 1], pos[other, 2], pos[other, 3]
+        obb_xmin = float(np.min(ox))
+        obb_ymin = float(np.min(oy))
+        obb_xmax = float(np.max(ox + ow))
+        obb_ymax = float(np.max(oy + oh))
+
+        # Sample up to 14 interior blocks to generate tight zero-gap pockets
+        m_other = ox.size
+        if m_other > 14:
+            samp = rng.choice(m_other, size=14, replace=False)
+        else:
+            samp = np.arange(m_other, dtype=np.int64)
+        sx, sy, sw, sh = ox[samp], oy[samp], ow[samp], oh[samp]
+
+        # Test original (wu, hu) and optionally 90-degree rotated (hu, wu) for soft blocks
+        orientations: List[Tuple[float, float]] = [(wu, hu)]
+        if (not is_fixed_shape[u]) and (mib_col[u] == 0) and abs(wu - hu) > 1e-4:
+            a_u = float(area_arr[u])
+            if a_u > 0 and abs(wu * hu - a_u) / a_u <= 0.0095 and abs(math.log(hu / max(wu, 1e-9))) <= LOG_R_MAX:
+                orientations.append((hu, wu))
+
+        best_cand = None
+        best_ev_c = None
+        for tw, th in orientations:
+            # Pairwise abutment pockets around sampled blocks (fast: 8*14 + 4 corners)
+            cx_list = [
+                sx + sw, sx + sw, sx - tw, sx - tw,
+                sx, sx + sw - tw, sx, sx + sw - tw,
+            ]
+            cy_list = [
+                sy, sy + sh - th, sy, sy + sh - th,
+                sy + sh, sy + sh, sy - th, sy - th,
+            ]
+            cand_x = np.concatenate(cx_list + [np.array([obb_xmin, obb_xmax - tw, obb_xmin, obb_xmax - tw])])
+            cand_y = np.concatenate(cy_list + [np.array([obb_ymin, obb_ymin, obb_ymax - th, obb_ymax - th])])
+
+            # Keep only pockets that strictly shrink bbox (or stay inside obb)
+            n_xmin = np.minimum(obb_xmin, cand_x)
+            n_ymin = np.minimum(obb_ymin, cand_y)
+            n_xmax = np.maximum(obb_xmax, cand_x + tw)
+            n_ymax = np.maximum(obb_ymax, cand_y + th)
+            n_bb = (n_xmax - n_xmin) * (n_ymax - n_ymin)
+            shrink_mask = n_bb < cur_bb * (1.0 - 1e-5)
+            if not np.any(shrink_mask):
+                continue
+
+            vx, vy = _filter_non_overlapping(
+                cand_x[shrink_mask], cand_y[shrink_mask], tw, th, ox, oy, ow, oh, tol=1e-7
+            )
+            if vx.size == 0:
+                continue
+
+            # Evaluate top 4 valid pockets closest to u's original position
+            d_u = np.abs(vx - ux) + np.abs(vy - uy)
+            for k_i in np.argsort(d_u)[:4]:
+                pos[u] = [float(vx[k_i]), float(vy[k_i]), tw, th]
+                ev_c = ev.eval(pos, check_ov=False, check_dims=False)
+                if best_ev_c is None or ev_c["raw_cost"] < best_ev_c["raw_cost"]:
+                    best_ev_c = ev_c
+                    best_cand = (float(vx[k_i]), float(vy[k_i]), tw, th)
+            if best_cand is not None:
+                break
+
+        if best_cand is not None and best_ev_c is not None:
+            pos[u] = best_cand
+            if _accept_or_revert(best_ev_c, temp):
+                return True
+        pos[u] = old_row
+        return False
 
     for step in range(sa_steps):
         frac = step / max(1, sa_steps - 1)
         temp = t_start * ((t_end / t_start) ** frac)
         r = float(rng.random())
 
-        if r < 0.35:
-            # Local translation
+        need_clust = has_clusters and cur_eval["grouping_viol"] > 0
+        need_bnd = has_boundaries and cur_eval["boundary_viol"] > 0
+
+        # Adaptive move dispatch: spend budget on active violations first
+        p_clust = 0.28 if need_clust else 0.0
+        p_bnd = p_clust + (0.28 if need_bnd else 0.0)
+        p_shrink = p_bnd + 0.24
+        p_wl_shift = p_shrink + 0.10
+        p_swap = p_wl_shift + 0.05
+
+        if r < p_clust:
+            _try_cluster_repair(temp)
+            continue
+
+        if r < p_bnd:
+            _try_boundary_repair(temp)
+            continue
+
+        if r < p_shrink:
+            _try_bbox_shrink(temp)
+            continue
+
+        if r < p_wl_shift:
+            # Wirelength-guided inward/neighbor pocket slide
             idx = int(movable[int(rng.integers(0, movable.size))])
-            scale = max(math.sqrt(max(cur_eval["bbox_area"], 1.0) / max(n, 1)), 1e-2) * 0.35
-            dx = float(rng.normal(0.0, scale))
-            dy = float(rng.normal(0.0, scale))
-            old_x, old_y = pos[idx, 0], pos[idx, 1]
-            nx, ny = old_x + dx, old_y + dy
+            old_x, old_y, wi, hi = float(pos[idx, 0]), float(pos[idx, 1]), float(pos[idx, 2]), float(pos[idx, 3])
+            w_sum = 0.0
+            tx_sum = 0.0
+            ty_sum = 0.0
+            for nbr, wt in b2b_nbrs[idx]:
+                tx_sum += wt * (pos[nbr, 0] + 0.5 * pos[nbr, 2])
+                ty_sum += wt * (pos[nbr, 1] + 0.5 * pos[nbr, 3])
+                w_sum += wt
+            for xpin, ypin, wt in p2b_nbrs[idx]:
+                tx_sum += wt * xpin
+                ty_sum += wt * ypin
+                w_sum += wt
+            if w_sum > 0.0:
+                target_cx = tx_sum / w_sum
+                target_cy = ty_sum / w_sum
+            else:
+                target_cx = float(np.mean(pos[:, 0] + 0.5 * pos[:, 2]))
+                target_cy = float(np.mean(pos[:, 1] + 0.5 * pos[:, 3]))
+            axis = int(rng.integers(0, 2))
+            if axis == 0:
+                nx = _slide_inward_axis(pos, idx, target_cx, target_cy, axis=0)
+                ny = old_y
+            else:
+                nx = old_x
+                ny = _slide_inward_axis(pos, idx, target_cx, target_cy, axis=1)
+            if abs(nx - old_x) <= 1e-5 and abs(ny - old_y) <= 1e-5:
+                continue
             other = np.ones(n, dtype=bool)
             other[idx] = False
             if _block_overlaps_any(
-                nx, ny, pos[idx, 2], pos[idx, 3],
-                pos[other, 0], pos[other, 1], pos[other, 2], pos[other, 3], tol=1e-7
+                nx, ny, wi, hi, pos[other, 0], pos[other, 1], pos[other, 2], pos[other, 3], tol=1e-7
             ):
                 continue
-            pos[idx, 0] = nx
-            pos[idx, 1] = ny
+            pos[idx, 0], pos[idx, 1] = nx, ny
             new_eval = ev.eval(pos, check_ov=False, check_dims=False)
-            delta = new_eval["raw_cost"] - cur_raw
-            if delta <= 0 or float(rng.random()) < math.exp(-delta / max(temp, 1e-12)):
-                cur_raw = new_eval["raw_cost"]
-                cur_eval = new_eval
-                if cur_raw < best_raw:
-                    best_raw = cur_raw
-                    best_pos = pos.copy()
-            else:
-                pos[idx, 0] = old_x
-                pos[idx, 1] = old_y
+            if not _accept_or_revert(new_eval, temp):
+                pos[idx, 0], pos[idx, 1] = old_x, old_y
+            continue
 
-        elif r < 0.60 and movable.size >= 2:
-            # Center swap
+        if r < p_swap and movable.size >= 2:
+            # Size-matched 1-swap between two movable blocks
             i = int(movable[int(rng.integers(0, movable.size))])
-            j = int(movable[int(rng.integers(0, movable.size))])
+            wi, hi = float(pos[i, 2]), float(pos[i, 3])
+            diffs = np.abs(pos[movable, 2] - wi) + np.abs(pos[movable, 3] - hi)
+            diffs[movable == i] = 1e18
+            k_top = min(6, movable.size - 1)
+            top_js = movable[np.argpartition(diffs, k_top - 1)[:k_top]]
+            j = int(top_js[int(rng.integers(0, top_js.size))])
             if i == j:
                 continue
             old_i = pos[i].copy()
@@ -1231,59 +1807,13 @@ def _stage_e_sa(
                 continue
 
             new_eval = ev.eval(pos, check_ov=False, check_dims=False)
-            delta = new_eval["raw_cost"] - cur_raw
-            if delta <= 0 or float(rng.random()) < math.exp(-delta / max(temp, 1e-12)):
-                cur_raw = new_eval["raw_cost"]
-                cur_eval = new_eval
-                if cur_raw < best_raw:
-                    best_raw = cur_raw
-                    best_pos = pos.copy()
-            else:
+            if not _accept_or_revert(new_eval, temp):
                 pos[i] = old_i
                 pos[j] = old_j
+            continue
 
-        elif r < 0.75:
-            # 15% probability bbox-edge inward shrink move
-            x_min_bb = float(np.min(pos[:, 0]))
-            y_min_bb = float(np.min(pos[:, 1]))
-            x_max_bb = float(np.max(pos[:, 0] + pos[:, 2]))
-            y_max_bb = float(np.max(pos[:, 1] + pos[:, 3]))
-            on_l = (np.abs(pos[:, 0] - x_min_bb) < 1e-6) & ((bound_col & 1) == 0)
-            on_r = (np.abs(pos[:, 0] + pos[:, 2] - x_max_bb) < 1e-6) & ((bound_col & 2) == 0)
-            on_t = (np.abs(pos[:, 1] + pos[:, 3] - y_max_bb) < 1e-6) & ((bound_col & 4) == 0)
-            on_b = (np.abs(pos[:, 1] - y_min_bb) < 1e-6) & ((bound_col & 8) == 0)
-            outer_cands = np.flatnonzero((~is_preplaced) & (on_l | on_r | on_t | on_b))
-            if outer_cands.size == 0:
-                continue
-            idx = int(outer_cands[int(rng.integers(0, outer_cands.size))])
-            cent_x = float(np.mean(pos[:, 0] + 0.5 * pos[:, 2]))
-            cent_y = float(np.mean(pos[:, 1] + 0.5 * pos[:, 3]))
-            old_x, old_y = pos[idx, 0], pos[idx, 1]
-            nx = _slide_inward_axis(pos, idx, cent_x, cent_y, axis=0) if (on_l[idx] or on_r[idx]) else old_x
-            ny = _slide_inward_axis(pos, idx, cent_x, cent_y, axis=1) if (on_t[idx] or on_b[idx]) else old_y
-            other = np.ones(n, dtype=bool)
-            other[idx] = False
-            if _block_overlaps_any(
-                nx, ny, pos[idx, 2], pos[idx, 3],
-                pos[other, 0], pos[other, 1], pos[other, 2], pos[other, 3], tol=1e-7
-            ):
-                continue
-            pos[idx, 0] = nx
-            pos[idx, 1] = ny
-            new_eval = ev.eval(pos, check_ov=False, check_dims=False)
-            delta = new_eval["raw_cost"] - cur_raw
-            if delta <= 0 or float(rng.random()) < math.exp(-delta / max(temp, 1e-12)):
-                cur_raw = new_eval["raw_cost"]
-                cur_eval = new_eval
-                if cur_raw < best_raw:
-                    best_raw = cur_raw
-                    best_pos = pos.copy()
-            else:
-                pos[idx, 0] = old_x
-                pos[idx, 1] = old_y
-
-        elif r < 0.90 and (soft_movable.size > 0 or len(mib_free_groups) > 0):
-            # Aspect ratio tweak
+        if soft_movable.size > 0 or len(mib_free_groups) > 0:
+            # Aspect ratio tweak (soft or pure-soft MIB group)
             if len(mib_free_groups) > 0 and (soft_movable.size == 0 or rng.random() < 0.35):
                 grp_idx, eff_area = mib_free_groups[int(rng.integers(0, len(mib_free_groups)))]
                 if np.any(is_preplaced[grp_idx]) or np.any(is_fixed_shape[grp_idx]):
@@ -1316,14 +1846,7 @@ def _stage_e_sa(
                     pos[grp_idx] = old_grp
                     continue
                 new_eval = ev.eval(pos, check_ov=False, check_dims=False)
-                delta = new_eval["raw_cost"] - cur_raw
-                if delta <= 0 or float(rng.random()) < math.exp(-delta / max(temp, 1e-12)):
-                    cur_raw = new_eval["raw_cost"]
-                    cur_eval = new_eval
-                    if cur_raw < best_raw:
-                        best_raw = cur_raw
-                        best_pos = pos.copy()
-                else:
+                if not _accept_or_revert(new_eval, temp):
                     pos[grp_idx] = old_grp
             elif soft_movable.size > 0:
                 idx = int(soft_movable[int(rng.integers(0, soft_movable.size))])
@@ -1346,80 +1869,8 @@ def _stage_e_sa(
                     continue
                 pos[idx] = [nx, ny, nw, nh]
                 new_eval = ev.eval(pos, check_ov=False, check_dims=False)
-                delta = new_eval["raw_cost"] - cur_raw
-                if delta <= 0 or float(rng.random()) < math.exp(-delta / max(temp, 1e-12)):
-                    cur_raw = new_eval["raw_cost"]
-                    cur_eval = new_eval
-                    if cur_raw < best_raw:
-                        best_raw = cur_raw
-                        best_pos = pos.copy()
-                else:
+                if not _accept_or_revert(new_eval, temp):
                     pos[idx] = old_row
-
-        elif constrained_movable.size > 0:
-            # Cluster / boundary targeted snap
-            idx = int(constrained_movable[int(rng.integers(0, constrained_movable.size))])
-            old_x, old_y = pos[idx, 0], pos[idx, 1]
-            wi, hi = pos[idx, 2], pos[idx, 3]
-            cid = int(clust_col[idx])
-            bcode = int(bound_col[idx])
-            nx, ny = old_x, old_y
-            if cid > 0 and (bcode == 0 or rng.random() < 0.5):
-                peers = np.flatnonzero(clust_col == cid)
-                peers = peers[peers != idx]
-                if peers.size == 0:
-                    continue
-                v = int(peers[int(rng.integers(0, peers.size))])
-                xv, yv, wv, hv = pos[v]
-                side = int(rng.integers(0, 4))
-                min_ey = min(1e-3, 0.25 * min(hi, hv))
-                min_ex = min(1e-3, 0.25 * min(wi, wv))
-                if side == 0:
-                    nx = xv - wi
-                    ny = float(np.clip(old_y, yv - hi + min_ey, yv + hv - min_ey))
-                elif side == 1:
-                    nx = xv + wv
-                    ny = float(np.clip(old_y, yv - hi + min_ey, yv + hv - min_ey))
-                elif side == 2:
-                    nx = float(np.clip(old_x, xv - wi + min_ex, xv + wv - min_ex))
-                    ny = yv - hi
-                else:
-                    nx = float(np.clip(old_x, xv - wi + min_ex, xv + wv - min_ex))
-                    ny = yv + hv
-            elif bcode > 0:
-                other = np.ones(n, dtype=bool)
-                other[idx] = False
-                ox, oy, ow, oh = pos[other, 0], pos[other, 1], pos[other, 2], pos[other, 3]
-                if bcode & 1:
-                    nx = float(np.min(ox))
-                elif bcode & 2:
-                    nx = float(np.max(ox + ow)) - wi
-                if bcode & 4:
-                    ny = float(np.max(oy + oh)) - hi
-                elif bcode & 8:
-                    ny = float(np.min(oy))
-            else:
-                continue
-
-            other = np.ones(n, dtype=bool)
-            other[idx] = False
-            if _block_overlaps_any(
-                nx, ny, wi, hi, pos[other, 0], pos[other, 1], pos[other, 2], pos[other, 3], tol=1e-7
-            ):
-                continue
-            pos[idx, 0] = nx
-            pos[idx, 1] = ny
-            new_eval = ev.eval(pos, check_ov=False, check_dims=False)
-            delta = new_eval["raw_cost"] - cur_raw
-            if delta <= 0 or float(rng.random()) < math.exp(-delta / max(temp, 1e-12)):
-                cur_raw = new_eval["raw_cost"]
-                cur_eval = new_eval
-                if cur_raw < best_raw:
-                    best_raw = cur_raw
-                    best_pos = pos.copy()
-            else:
-                pos[idx, 0] = old_x
-                pos[idx, 1] = old_y
 
     return best_pos
 

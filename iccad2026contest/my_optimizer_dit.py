@@ -30,6 +30,7 @@ from dit_flow.data import build_problem_item, collate_floorplan_batch  # noqa: E
 from dit_flow.flow import sample_ode  # noqa: E402
 from dit_flow.geometry import (  # noqa: E402
     Frame,
+    apply_d4_to_sample,
     norm_boxes_to_real_xywh,
     state_to_norm_boxes,
 )
@@ -50,8 +51,46 @@ def _resolve_device(device_spec: str) -> torch.device:
     return torch.device(spec)
 
 
+def apply_d4_norm_boxes(boxes_norm: torch.Tensor, op_id: int) -> torch.Tensor:
+    """Apply forward D4 symmetry (`op_id in 0..7`) to `[..., 4]` normalized `[cx, cy, w, h]` boxes."""
+    op = int(op_id) & 7
+    if op == 0:
+        return boxes_norm.clone()
+    cx = boxes_norm[..., 0]
+    cy = boxes_norm[..., 1]
+    w = boxes_norm[..., 2]
+    h = boxes_norm[..., 3]
+    if op & 1:  # flip_x
+        cx = -cx
+    if (op >> 1) & 1:  # flip_y
+        cy = -cy
+    if (op >> 2) & 1:  # transpose
+        cx, cy = cy, cx
+        w, h = h, w
+    return torch.stack([cx, cy, w, h], dim=-1)
+
+
+def inv_d4_norm_boxes(boxes_norm: torch.Tensor, op_id: int) -> torch.Tensor:
+    """Apply exact inverse D4 symmetry (`op_id in 0..7`) to `[..., 4]` normalized `[cx, cy, w, h]` boxes."""
+    op = int(op_id) & 7
+    if op == 0:
+        return boxes_norm.clone()
+    cx = boxes_norm[..., 0]
+    cy = boxes_norm[..., 1]
+    w = boxes_norm[..., 2]
+    h = boxes_norm[..., 3]
+    if (op >> 2) & 1:  # undo transpose first
+        cx, cy = cy, cx
+        w, h = h, w
+    if (op >> 1) & 1:  # undo flip_y
+        cy = -cy
+    if op & 1:  # undo flip_x
+        cx = -cx
+    return torch.stack([cx, cy, w, h], dim=-1)
+
+
 class MyDiTOptimizer(FloorplanOptimizer):
-    """Pair-Biased DiT + Flow Matching optimizer with Best-of-K sampling and legalizer."""
+    """Pair-Biased DiT + Flow Matching optimizer with Best-of-K sampling, D4 TTA, and legalizer."""
 
     def __init__(
         self,
@@ -63,6 +102,7 @@ class MyDiTOptimizer(FloorplanOptimizer):
         solver: Optional[str] = None,
         device: Optional[str] = None,
         seed: int = 42,
+        use_tta: Optional[bool] = None,
     ) -> None:
         super().__init__(verbose=verbose)
         default_ckpt = str(_REPO_ROOT / "outputs" / "dit_flow" / "best.pt")
@@ -73,6 +113,14 @@ class MyDiTOptimizer(FloorplanOptimizer):
         self.solver = str(solver if solver is not None else os.environ.get("FLOORSET_DIT_SOLVER", "heun"))
         self.device = _resolve_device(device if device is not None else os.environ.get("FLOORSET_DIT_DEVICE", "cpu"))
         self.seed = int(seed)
+        if use_tta is not None:
+            self.use_tta = bool(use_tta)
+        else:
+            tta_env = os.environ.get("FLOORSET_DIT_TTA")
+            if tta_env is not None and tta_env.strip() != "":
+                self.use_tta = tta_env.strip().lower() not in ("0", "false", "no", "off")
+            else:
+                self.use_tta = self.k >= 4
         self._call_idx = 0
         self.model = self._load_model()
 
@@ -133,7 +181,7 @@ class MyDiTOptimizer(FloorplanOptimizer):
         pins_t = torch.as_tensor(pins_pos, dtype=torch.float32)
         tpos_t = torch.as_tensor(target_positions, dtype=torch.float32)[:n] if target_positions is not None else None
 
-        item = build_problem_item(
+        base_item = build_problem_item(
             area=area_t,
             con=con_t,
             b2b=b2b_t,
@@ -143,10 +191,20 @@ class MyDiTOptimizer(FloorplanOptimizer):
             fp_sol_whxy=None,
             d4_op=0,
         )
-        frame = Frame.from_tensor(item["frame_params"])
+        base_frame = Frame.from_tensor(base_item["frame_params"])
 
         k_samples = max(1, self.k)
-        batch_cpu = collate_floorplan_batch([item] * k_samples)
+        if self.use_tta and k_samples > 1:
+            d4_ops = [idx_k % 8 for idx_k in range(k_samples)]
+            items = [
+                base_item if op == 0 else apply_d4_to_sample(base_item, op)
+                for op in d4_ops
+            ]
+        else:
+            d4_ops = [0] * k_samples
+            items = [base_item] * k_samples
+
+        batch_cpu = collate_floorplan_batch(items)
         batch = self._move_batch_to_device(batch_cpu)
 
         gen = torch.Generator(device=self.device)
@@ -181,10 +239,14 @@ class MyDiTOptimizer(FloorplanOptimizer):
         raw_hpwls: List[float] = []
 
         for idx_k in range(k_samples):
-            real_xywh = norm_boxes_to_real_xywh(boxes_norm[idx_k, :n], frame).numpy()
+            b_norm = boxes_norm[idx_k, :n]
+            op = d4_ops[idx_k]
+            if op != 0:
+                b_norm = inv_d4_norm_boxes(b_norm, op)
+            real_xywh = norm_boxes_to_real_xywh(b_norm, base_frame).numpy()
             np_rng = np.random.default_rng(self.seed * 1000 + self._call_idx * 37 + idx_k)
             if k_samples > 1:
-                omode = "bl" if (idx_k % 2 == 0) else "bnd_wave"
+                omode = "bl" if ((idx_k + (idx_k // 8)) % 2 == 0) else "bnd_wave"
             else:
                 omode = "auto"
             leg = legalize_layout(

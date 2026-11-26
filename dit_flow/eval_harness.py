@@ -135,6 +135,7 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
         sa_steps=args.sa_steps,
         solver=args.solver,
         device=args.device,
+        use_tta=bool(args.tta),
     )
 
     per_case: List[Dict[str, Any]] = []
@@ -195,6 +196,7 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
         "split": args.split,
         "ckpt": str(optimizer.ckpt_path),
         "k": args.k,
+        "tta": bool(args.tta),
         "steps": args.steps,
         "sa_steps": args.sa_steps,
         "solver": args.solver,
@@ -249,6 +251,7 @@ def main() -> None:
     parser.add_argument("--test-ids", type=str, default=None, help="Comma-separated IDs or ranges (e.g. 0-9,15)")
     parser.add_argument("--limit", type=int, default=None, help="Max number of cases to evaluate")
     parser.add_argument("--k", type=int, default=8, help="Best-of-K parallel ODE samples")
+    parser.add_argument("--tta", type=int, default=1, choices=[0, 1], help="Enable exact D4 TTA (0/1)")
     parser.add_argument("--steps", type=int, default=15, help="ODE integration steps")
     parser.add_argument("--sa-steps", type=int, default=200, help="Local SA refinement steps")
     parser.add_argument("--solver", type=str, default="heun", choices=["heun", "euler"])
