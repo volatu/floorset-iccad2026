@@ -27,7 +27,11 @@ else:
     from iccad2026_evaluate import FloorplanOptimizer  # type: ignore
 
 from dit_flow.data import build_problem_item, collate_floorplan_batch  # noqa: E402
-from dit_flow.flow import sample_ode  # noqa: E402
+from dit_flow.flow import (  # noqa: E402
+    make_physics_guidance_fn,
+    sample_ode,
+    targeted_repaint_refine,
+)
 from dit_flow.geometry import (  # noqa: E402
     Frame,
     apply_d4_to_sample,
@@ -35,6 +39,7 @@ from dit_flow.geometry import (  # noqa: E402
     state_to_norm_boxes,
 )
 from dit_flow.legalizer import (  # noqa: E402
+    continuous_wall_legalize_batch,
     fast_eval_proxy,
     legalize_layout,
     refine_layout_sa,
@@ -49,6 +54,15 @@ def _resolve_device(device_spec: str) -> torch.device:
     if spec == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
     return torch.device(spec)
+
+
+def _parse_bool_arg(val: Optional[bool], env_name: str, default: bool) -> bool:
+    if val is not None:
+        return bool(val)
+    raw = os.environ.get(env_name)
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() not in ("0", "false", "no", "off")
+    return default
 
 
 def apply_d4_norm_boxes(boxes_norm: torch.Tensor, op_id: int) -> torch.Tensor:
@@ -89,6 +103,24 @@ def inv_d4_norm_boxes(boxes_norm: torch.Tensor, op_id: int) -> torch.Tensor:
     return torch.stack([cx, cy, w, h], dim=-1)
 
 
+def inv_d4_state(x_state: torch.Tensor, op_id: int) -> torch.Tensor:
+    """Apply exact inverse D4 symmetry (`op_id in 0..7`) to `[..., 3]` normalized `[cx, cy, log_r]` states."""
+    op = int(op_id) & 7
+    if op == 0:
+        return x_state.clone()
+    cx = x_state[..., 0]
+    cy = x_state[..., 1]
+    lr = x_state[..., 2]
+    if (op >> 2) & 1:  # undo transpose first
+        cx, cy = cy, cx
+        lr = -lr
+    if (op >> 1) & 1:  # undo flip_y
+        cy = -cy
+    if op & 1:  # undo flip_x
+        cx = -cx
+    return torch.stack([cx, cy, lr], dim=-1)
+
+
 class MyDiTOptimizer(FloorplanOptimizer):
     """Pair-Biased DiT + Flow Matching optimizer with Best-of-K sampling, D4 TTA, and legalizer."""
 
@@ -103,6 +135,12 @@ class MyDiTOptimizer(FloorplanOptimizer):
         device: Optional[str] = None,
         seed: int = 42,
         use_tta: Optional[bool] = None,
+        use_continuous_leg: Optional[bool] = None,
+        cont_steps: Optional[int] = None,
+        guidance_scale: Optional[float] = None,
+        guidance_t_min: Optional[float] = None,
+        repaint_rounds: Optional[int] = None,
+        top_sa: Optional[int] = None,
     ) -> None:
         super().__init__(verbose=verbose)
         default_ckpt = str(_REPO_ROOT / "outputs" / "dit_flow" / "best.pt")
@@ -113,14 +151,20 @@ class MyDiTOptimizer(FloorplanOptimizer):
         self.solver = str(solver if solver is not None else os.environ.get("FLOORSET_DIT_SOLVER", "heun"))
         self.device = _resolve_device(device if device is not None else os.environ.get("FLOORSET_DIT_DEVICE", "cpu"))
         self.seed = int(seed)
-        if use_tta is not None:
-            self.use_tta = bool(use_tta)
-        else:
-            tta_env = os.environ.get("FLOORSET_DIT_TTA")
-            if tta_env is not None and tta_env.strip() != "":
-                self.use_tta = tta_env.strip().lower() not in ("0", "false", "no", "off")
-            else:
-                self.use_tta = self.k >= 4
+        self.use_tta = _parse_bool_arg(use_tta, "FLOORSET_DIT_TTA", self.k >= 4)
+        self.use_continuous_leg = _parse_bool_arg(use_continuous_leg, "FLOORSET_DIT_CONT_LEG", True)
+        self.cont_steps = int(cont_steps if cont_steps is not None else os.environ.get("FLOORSET_DIT_CONT_STEPS", "180"))
+        self.guidance_scale = float(
+            guidance_scale if guidance_scale is not None else os.environ.get("FLOORSET_DIT_GUIDANCE", "0.0")
+        )
+        self.guidance_t_min = float(
+            guidance_t_min if guidance_t_min is not None else os.environ.get("FLOORSET_DIT_GUIDANCE_T_MIN", "0.55")
+        )
+        self.repaint_rounds = int(
+            repaint_rounds if repaint_rounds is not None else os.environ.get("FLOORSET_DIT_REPAINT", "0")
+        )
+        self.top_sa = int(top_sa if top_sa is not None else os.environ.get("FLOORSET_DIT_TOP_SA", "2"))
+        self._guidance_fn = make_physics_guidance_fn()
         self._call_idx = 0
         self.model = self._load_model()
 
@@ -194,8 +238,18 @@ class MyDiTOptimizer(FloorplanOptimizer):
         base_frame = Frame.from_tensor(base_item["frame_params"])
 
         k_samples = max(1, self.k)
-        if self.use_tta and k_samples > 1:
+        k_canon = k_samples
+        if self.use_tta and k_samples >= 4:
+            k_canon = max(1, k_samples // 2)
+            k_d4 = k_samples - k_canon
+            d4_ops = [0] * k_canon + [((j % 7) + 1) for j in range(k_d4)]
+            items = [
+                base_item if op == 0 else apply_d4_to_sample(base_item, op)
+                for op in d4_ops
+            ]
+        elif self.use_tta and k_samples > 1:
             d4_ops = [idx_k % 8 for idx_k in range(k_samples)]
+            k_canon = 1
             items = [
                 base_item if op == 0 else apply_d4_to_sample(base_item, op)
                 for op in d4_ops
@@ -218,15 +272,23 @@ class MyDiTOptimizer(FloorplanOptimizer):
                 num_steps=self.steps,
                 solver=self.solver,
                 time_power=1.5,
+                guidance_fn=self._guidance_fn if self.guidance_scale > 0.0 else None,
+                guidance_scale=self.guidance_scale,
+                guidance_t_min=self.guidance_t_min,
                 generator=gen,
             )
-            boxes_norm = state_to_norm_boxes(
-                x1_hat,
-                batch["eff_area_norm"],
-                batch["is_fixed_shape"],
-                batch["fixed_wh_norm"],
-                batch["mask"],
-            ).cpu()
+            x1_canon = torch.stack(
+                [
+                    x1_hat[idx_k, :n] if d4_ops[idx_k] == 0 else inv_d4_state(x1_hat[idx_k, :n], d4_ops[idx_k])
+                    for idx_k in range(k_samples)
+                ],
+                dim=0,
+            )
+            eff_a_c = base_item["eff_area_norm"][:n].to(self.device).unsqueeze(0).expand(k_samples, n)
+            is_fix_c = base_item["is_fixed_shape"][:n].to(self.device).unsqueeze(0).expand(k_samples, n)
+            fwh_c = base_item["fixed_wh_norm"][:n].to(self.device).unsqueeze(0).expand(k_samples, n, 2)
+            mask_c = torch.ones((k_samples, n), device=self.device, dtype=torch.bool)
+            boxes_canon = state_to_norm_boxes(x1_canon, eff_a_c, is_fix_c, fwh_c, mask_c).cpu()
 
         area_np = area_t.detach().cpu().numpy().astype(np.float64)
         con_np = con_t.detach().cpu().numpy().astype(np.float64)
@@ -236,17 +298,35 @@ class MyDiTOptimizer(FloorplanOptimizer):
         tpos_np = tpos_t.detach().cpu().numpy().astype(np.float64) if tpos_t is not None else None
 
         candidates: List[List[Tuple[float, float, float, float]]] = []
-        raw_hpwls: List[float] = []
 
-        for idx_k in range(k_samples):
-            b_norm = boxes_norm[idx_k, :n]
-            op = d4_ops[idx_k]
-            if op != 0:
-                b_norm = inv_d4_norm_boxes(b_norm, op)
-            real_xywh = norm_boxes_to_real_xywh(b_norm, base_frame).numpy()
+        if self.use_continuous_leg:
+            cont_cands = continuous_wall_legalize_batch(
+                x1_canon,
+                base_item,
+                area_np,
+                con_np,
+                b2b_np,
+                p2b_np,
+                pins_np,
+                target_pos_np=tpos_np,
+                n_steps=self.cont_steps,
+            )
+            candidates.extend(cont_cands)
+
+        if self.use_continuous_leg and k_samples > 1:
+            raw_pack = [0, 1] + ([k_canon, k_canon + 1] if k_canon < k_samples else [])
+            pack_indices: List[int] = []
+            for p_i in raw_pack:
+                if 0 <= p_i < k_samples and p_i not in pack_indices:
+                    pack_indices.append(p_i)
+        else:
+            pack_indices = list(range(k_samples))
+
+        for pi, idx_k in enumerate(pack_indices):
+            real_xywh = norm_boxes_to_real_xywh(boxes_canon[idx_k, :n], base_frame).numpy()
             np_rng = np.random.default_rng(self.seed * 1000 + self._call_idx * 37 + idx_k)
             if k_samples > 1:
-                omode = "bl" if ((idx_k + (idx_k // 8)) % 2 == 0) else "bnd_wave"
+                omode = "bl" if (pi % 2 == 0) else "bnd_wave"
             else:
                 omode = "auto"
             leg = legalize_layout(
@@ -262,56 +342,130 @@ class MyDiTOptimizer(FloorplanOptimizer):
                 order_mode=omode,
             )
             candidates.append(leg)
-            ev0 = fast_eval_proxy(
-                np.asarray(leg, dtype=np.float64),
-                area_np,
-                con_np,
-                b2b_np,
-                p2b_np,
-                pins_np,
-                target_pos=tpos_np,
-            )
-            raw_hpwls.append(ev0["hpwl"])
 
-        hpwl_med = max(float(np.median(raw_hpwls)), 1e-6)
+        def _score_candidates():
+            raw_hpwls_local: List[float] = []
+            for cand in candidates:
+                ev0 = fast_eval_proxy(
+                    np.asarray(cand, dtype=np.float64),
+                    area_np,
+                    con_np,
+                    b2b_np,
+                    p2b_np,
+                    pins_np,
+                    target_pos=tpos_np,
+                )
+                raw_hpwls_local.append(ev0["hpwl"])
+            h_med = max(float(np.median(raw_hpwls_local)), 1e-6)
+            scored_local: List[Tuple[Tuple[int, float], int, Dict[str, float]]] = []
+            for idx_c, cand in enumerate(candidates):
+                ev = fast_eval_proxy(
+                    np.asarray(cand, dtype=np.float64),
+                    area_np,
+                    con_np,
+                    b2b_np,
+                    p2b_np,
+                    pins_np,
+                    target_pos=tpos_np,
+                    hpwl_ref=h_med,
+                    area_ref=area_sum,
+                    unclamped=True,
+                )
+                scored_local.append(((0 if ev["is_feasible"] else 1, ev["raw_cost"]), idx_c, ev))
+            scored_local.sort(key=lambda item: item[0])
+            return h_med, scored_local
+
         pos_area = area_np[area_np > 0]
         area_sum = max(float(np.sum(pos_area)) if pos_area.size > 0 else 1.0, 1e-6)
-
-        best_idx = 0
-        best_key = (1, float("inf"))
-        for idx_k, cand in enumerate(candidates):
-            ev = fast_eval_proxy(
-                np.asarray(cand, dtype=np.float64),
-                area_np,
-                con_np,
-                b2b_np,
-                p2b_np,
-                pins_np,
-                target_pos=tpos_np,
-                hpwl_ref=hpwl_med,
-                area_ref=area_sum,
-                unclamped=True,
-            )
-            key = (0 if ev["is_feasible"] else 1, ev["raw_cost"])
-            if key < best_key:
-                best_key = key
-                best_idx = idx_k
-
+        hpwl_med, scored = _score_candidates()
+        best_key, best_idx, _ = scored[0]
         best_positions = candidates[best_idx]
+
+        if self.repaint_rounds > 0:
+            rep_cont = min(120, self.cont_steps)
+            for rr in range(self.repaint_rounds):
+                rep_cands = targeted_repaint_refine(
+                    self.model,
+                    base_item,
+                    base_frame,
+                    np.asarray(best_positions, dtype=np.float64),
+                    area_np,
+                    con_np,
+                    b2b_np,
+                    p2b_np,
+                    pins_np,
+                    tpos_np,
+                    self.device,
+                    seed=self.seed * 10000 + self._call_idx * 97 + rr,
+                    n_rollouts=4,
+                    t_start=0.50,
+                    num_steps=8,
+                    cont_steps=rep_cont,
+                    guidance_fn=self._guidance_fn if self.guidance_scale > 0.0 else None,
+                    guidance_scale=self.guidance_scale,
+                    guidance_t_min=self.guidance_t_min,
+                )
+                if rep_cands:
+                    candidates.extend(rep_cands)
+                    hpwl_med, scored = _score_candidates()
+                    best_key, best_idx, _ = scored[0]
+                    best_positions = candidates[best_idx]
+                else:
+                    break
+
         if self.sa_steps > 0:
-            np_rng = np.random.default_rng(self.seed * 1000 + self._call_idx * 37 + 999)
-            best_positions = refine_layout_sa(
-                np.asarray(best_positions, dtype=np.float64),
-                area_np,
-                con_np,
-                b2b_np,
-                p2b_np,
-                pins_np,
-                target_pos=tpos_np,
-                sa_steps=self.sa_steps,
-                hpwl_ref=hpwl_med,
-                area_ref=area_sum,
-                rng=np_rng,
-            )
+            n_top = max(1, self.top_sa)
+            selected: List[int] = []
+            seen_sigs = set()
+            for key_s, idx_c, ev_s in scored:
+                if key_s[0] != 0 and len(selected) > 0:
+                    continue
+                sig = (
+                    round(ev_s["hpwl"], 4),
+                    round(ev_s["bbox_area"], 4),
+                    int(ev_s["boundary_viol"]),
+                    int(ev_s["grouping_viol"]),
+                )
+                if sig in seen_sigs:
+                    continue
+                seen_sigs.add(sig)
+                selected.append(idx_c)
+                if len(selected) >= n_top:
+                    break
+            if not selected:
+                selected = [best_idx]
+
+            for rank_i, cand_i in enumerate(selected):
+                steps_i = self.sa_steps if rank_i == 0 else max(50, self.sa_steps // 2)
+                np_rng = np.random.default_rng(self.seed * 1000 + self._call_idx * 37 + 999 + rank_i)
+                refined = refine_layout_sa(
+                    np.asarray(candidates[cand_i], dtype=np.float64),
+                    area_np,
+                    con_np,
+                    b2b_np,
+                    p2b_np,
+                    pins_np,
+                    target_pos=tpos_np,
+                    sa_steps=steps_i,
+                    hpwl_ref=hpwl_med,
+                    area_ref=area_sum,
+                    rng=np_rng,
+                )
+                ev_r = fast_eval_proxy(
+                    np.asarray(refined, dtype=np.float64),
+                    area_np,
+                    con_np,
+                    b2b_np,
+                    p2b_np,
+                    pins_np,
+                    target_pos=tpos_np,
+                    hpwl_ref=hpwl_med,
+                    area_ref=area_sum,
+                    unclamped=True,
+                )
+                key_r = (0 if ev_r["is_feasible"] else 1, ev_r["raw_cost"])
+                if key_r < best_key:
+                    best_key = key_r
+                    best_positions = refined
 
         return best_positions

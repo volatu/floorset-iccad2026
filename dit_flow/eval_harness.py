@@ -66,13 +66,13 @@ def _load_local_val_items(data_root: str) -> List[Dict[str, Any]]:
         n_layouts = int(shard[0].shape[0])
         for layout_idx in range(n_layouts):
             area_con = shard[0][layout_idx]
-            area_v = area_con[:, 0].float()
+            area_v = area_con[:, 0].float().clone()
             con_v = area_con[:, 1:].float().clone()
-            b2b = shard[1][layout_idx].float()
-            p2b = shard[2][layout_idx].float()
-            pins = shard[3][layout_idx].float()
-            fp_v = shard[5][layout_idx].float()  # [N, 4] = [w, h, x, y]
-            metrics = shard[6][layout_idx].float()
+            b2b = shard[1][layout_idx].float().clone()
+            p2b = shard[2][layout_idx].float().clone()
+            pins = shard[3][layout_idx].float().clone()
+            fp_v = shard[5][layout_idx].float().clone()  # [N, 4] = [w, h, x, y]
+            metrics = shard[6][layout_idx].float().clone()
 
             bc = int(area_v.shape[0])
             gt_pos = [
@@ -136,6 +136,12 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
         solver=args.solver,
         device=args.device,
         use_tta=bool(args.tta),
+        use_continuous_leg=bool(args.cont_leg),
+        cont_steps=args.cont_steps,
+        guidance_scale=args.guidance,
+        guidance_t_min=args.guidance_t_min,
+        repaint_rounds=args.repaint,
+        top_sa=args.top_sa,
     )
 
     per_case: List[Dict[str, Any]] = []
@@ -197,6 +203,12 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
         "ckpt": str(optimizer.ckpt_path),
         "k": args.k,
         "tta": bool(args.tta),
+        "cont_leg": bool(args.cont_leg),
+        "cont_steps": int(args.cont_steps),
+        "guidance": float(args.guidance),
+        "guidance_t_min": float(args.guidance_t_min),
+        "repaint": int(args.repaint),
+        "top_sa": int(args.top_sa),
         "steps": args.steps,
         "sa_steps": args.sa_steps,
         "solver": args.solver,
@@ -214,6 +226,37 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
         "avg_runtime_s": sum(r["runtime_s"] for r in per_case) / max(n_cases, 1),
     }
 
+    buckets = [
+        ("N[21..45]", 0, 45),
+        ("N[46..75]", 46, 75),
+        ("N[76..100]", 76, 100),
+        ("N[101..120]", 101, 10000),
+    ]
+    bucket_stats: Dict[str, Dict[str, Any]] = {}
+    for label, lo, hi in buckets:
+        sub = [r for r in per_case if lo <= r["block_count"] <= hi]
+        if sub:
+            b_total = compute_total_score([r["cost"] for r in sub], [r["block_count"] for r in sub])
+            b_avg = sum(r["cost"] for r in sub) / len(sub)
+            b_hg = sum(r["hpwl_gap"] for r in sub) / len(sub)
+            b_ag = sum(r["area_gap"] for r in sub) / len(sub)
+            b_vr = sum(r["v_rel"] for r in sub) / len(sub)
+            b_bnd = sum(r["boundary_violations"] for r in sub)
+            b_grp = sum(r["grouping_violations"] for r in sub)
+            b_mib = sum(r["mib_violations"] for r in sub)
+            bucket_stats[label] = {
+                "count": len(sub),
+                "total_score_R1": float(b_total),
+                "avg_cost_R1": float(b_avg),
+                "mean_hpwl_gap": float(b_hg),
+                "mean_area_gap": float(b_ag),
+                "mean_v_rel": float(b_vr),
+                "bnd": int(b_bnd),
+                "grp": int(b_grp),
+                "mib": int(b_mib),
+            }
+    summary["buckets"] = bucket_stats
+
     print("=" * 64)
     print(f"FloorSet DiT Evaluation ({args.split}, N_cases={n_cases})")
     print("=" * 64)
@@ -229,6 +272,14 @@ def run_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
         f"{summary['total_grouping_violations']} / "
         f"{summary['total_mib_violations']}"
     )
+    if bucket_stats:
+        print("-" * 64)
+        for label, st in bucket_stats.items():
+            print(
+                f"  {label:12s} (n={st['count']:2d}): cost={st['total_score_R1']:.4f} "
+                f"avg={st['avg_cost_R1']:.4f} hg={st['mean_hpwl_gap']:.3f} "
+                f"ag={st['mean_area_gap']:.3f} b/g/m={st['bnd']}/{st['grp']}/{st['mib']}"
+            )
     print("-" * 64)
     print(f"Wall-clock avg_runtime_s         : {summary['avg_runtime_s']:.3f}s")
 
@@ -252,6 +303,12 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=None, help="Max number of cases to evaluate")
     parser.add_argument("--k", type=int, default=8, help="Best-of-K parallel ODE samples")
     parser.add_argument("--tta", type=int, default=1, choices=[0, 1], help="Enable exact D4 TTA (0/1)")
+    parser.add_argument("--cont-leg", type=int, default=1, choices=[0, 1], help="Enable continuous wall legalizer (0/1)")
+    parser.add_argument("--cont-steps", type=int, default=180, help="Continuous wall legalizer Adam steps")
+    parser.add_argument("--guidance", type=float, default=0.0, help="Late-ODE physics guidance scale")
+    parser.add_argument("--guidance-t-min", type=float, default=0.55, help="Minimum t to enable ODE guidance")
+    parser.add_argument("--repaint", type=int, default=0, help="Targeted RePaint partial re-noising rounds")
+    parser.add_argument("--top-sa", type=int, default=2, help="Number of top candidates to refine with SA")
     parser.add_argument("--steps", type=int, default=15, help="ODE integration steps")
     parser.add_argument("--sa-steps", type=int, default=200, help="Local SA refinement steps")
     parser.add_argument("--solver", type=str, default="heun", choices=["heun", "euler"])

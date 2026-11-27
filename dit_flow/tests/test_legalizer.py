@@ -492,6 +492,105 @@ class TestMyDiTOptimizerAndValidate(unittest.TestCase):
                 err = float((real_xywh[idx_p] - opt_target[idx_p]).abs().max().item())
                 self.assertLess(err, 1e-4, f"Preplaced mismatch at op={op}, idx={idx_p}, err={err}")
 
+    def test_inv_d4_state_roundtrip_all_8_ops(self) -> None:
+        from dit_flow.data import build_problem_item
+        from dit_flow.geometry import Frame, apply_d4_to_sample, norm_boxes_to_real_xywh, state_to_norm_boxes
+        from iccad2026contest.my_optimizer_dit import inv_d4_state
+
+        torch.manual_seed(11)
+        x_state = torch.randn(12, 3, dtype=torch.float32)
+        ds = FloorplanDatasetLiteTest(str(_REPO_ROOT))
+        ev = ContestEvaluator(str(_REPO_ROOT), verbose=False)
+        sample = ds[99]
+        area_t, b2b, p2b, pins, con = sample["input"]
+        bc = int((area_t != -1).sum().item())
+        _, gt_pos = ev._extract_baseline(99, sample["label"], b2b, p2b, pins, bc)
+        opt_target = torch.full((bc, 4), -1.0)
+        for i in range(bc):
+            if con[i, 1] != 0:
+                opt_target[i] = torch.tensor(gt_pos[i])
+            elif con[i, 0] != 0:
+                opt_target[i, 2:] = torch.tensor(gt_pos[i][2:])
+
+        # Build canonical sample WITH gt fp_sol_whxy so x1_target is populated for all nodes
+        gt_whxy = torch.tensor([[r[2], r[3], r[0], r[1]] for r in gt_pos], dtype=torch.float32)
+        base_item = build_problem_item(
+            area=area_t[:bc], con=con[:bc], b2b=b2b, p2b=p2b, pins=pins,
+            target_pos=opt_target, fp_sol_whxy=gt_whxy, d4_op=0,
+        )
+        base_frame = Frame.from_tensor(base_item["frame_params"])
+        x1_canon = base_item["x1_target"].clone()
+
+        for op in range(8):
+            it = apply_d4_to_sample(base_item, op)
+            rt = inv_d4_state(it["x1_target"], op)
+            max_err = float((rt - x1_canon).abs().max().item())
+            self.assertLess(max_err, 1e-5, f"inv_d4_state roundtrip failed at op={op}, err={max_err}")
+            # Also check preplaced reconstruction from inv_d4_state
+            mask = torch.ones(bc, dtype=torch.bool)
+            b_norm = state_to_norm_boxes(
+                rt, base_item["eff_area_norm"], base_item["is_fixed_shape"], base_item["fixed_wh_norm"], mask
+            )
+            real_xywh = norm_boxes_to_real_xywh(b_norm, base_frame)
+            prep_idx = torch.where(base_item["is_preplaced"])[0]
+            for idx_p in prep_idx.tolist():
+                err_p = float((real_xywh[idx_p] - opt_target[idx_p]).abs().max().item())
+                self.assertLess(err_p, 1e-4, f"Preplaced state roundtrip failed at op={op}, idx={idx_p}")
+
+        # Verify synthetic random state under apply_d4_to_sample matches inv_d4_state
+        syn_item = {"x1_target": x_state}
+        for op in range(8):
+            tr = apply_d4_to_sample(syn_item, op)["x1_target"]
+            self.assertLess(float((inv_d4_state(tr, op) - x_state).abs().max().item()), 1e-6)
+
+    def test_continuous_wall_legalize_batch_feasible_and_tight(self) -> None:
+        from dit_flow.data import build_problem_item
+        from dit_flow.legalizer import continuous_wall_legalize_batch
+
+        ds = FloorplanDatasetLiteTest(str(_REPO_ROOT))
+        ev = ContestEvaluator(str(_REPO_ROOT), verbose=False)
+        torch.manual_seed(42)
+        for idx in (89, 99):
+            sample = ds[idx]
+            area_t, b2b, p2b, pins, con = sample["input"]
+            bc = int((area_t != -1).sum().item())
+            baseline, gt_pos = ev._extract_baseline(idx, sample["label"], b2b, p2b, pins, bc)
+            opt_target = np.full((bc, 4), -1.0, dtype=np.float64)
+            for i in range(bc):
+                if con[i, 1] != 0:
+                    opt_target[i] = gt_pos[i]
+                elif con[i, 0] != 0:
+                    opt_target[i, 2:] = gt_pos[i][2:]
+            gt_whxy = torch.tensor([[r[2], r[3], r[0], r[1]] for r in gt_pos], dtype=torch.float32)
+            base_item = build_problem_item(
+                area=area_t[:bc], con=con[:bc], b2b=b2b, p2b=p2b, pins=pins,
+                target_pos=torch.tensor(opt_target, dtype=torch.float32), fp_sol_whxy=gt_whxy, d4_op=0,
+            )
+            x1_canon = base_item["x1_target"].unsqueeze(0).repeat(2, 1, 1)
+            x1_noisy = x1_canon + 0.04 * torch.randn_like(x1_canon)
+            area_np = area_t[:bc].numpy().astype(np.float64)
+            con_np = con[:bc].numpy().astype(np.float64)
+            b2b_np = b2b.numpy().astype(np.float64)
+            p2b_np = p2b.numpy().astype(np.float64)
+            pins_np = pins.numpy().astype(np.float64)
+
+            cands = continuous_wall_legalize_batch(
+                x1_noisy, base_item, area_np, con_np, b2b_np, p2b_np, pins_np,
+                target_pos_np=opt_target, n_steps=160,
+            )
+            self.assertEqual(len(cands), 2)
+            for k_i, leg in enumerate(cands):
+                m = evaluate_solution(
+                    {"positions": leg, "runtime": 1.0},
+                    baseline, con, b2b, p2b, pins, area_t, gt_pos, median_runtime=1.0,
+                )
+                self.assertTrue(m.is_feasible, f"Infeasible at idx={idx}, k={k_i}")
+                self.assertEqual(m.overlap_violations, 0, f"idx={idx}, k={k_i}")
+                self.assertEqual(m.area_violations, 0, f"idx={idx}, k={k_i}")
+                self.assertEqual(m.dimension_violations, 0, f"idx={idx}, k={k_i}")
+                self.assertEqual(m.mib_violations, 0, f"idx={idx}, k={k_i}")
+                self.assertLess(m.area_gap, 0.35, f"idx={idx}, k={k_i} ag={m.area_gap}")
+
     def test_sa_targeted_moves_improve_and_fast_on_n120(self) -> None:
         # 1. Synthetic cluster + boundary + bbox-outlier repair test
         # Block 0 (cluster 1) at (0,0), Block 1 (movable, non-cluster, Left-edge) at (10,0),

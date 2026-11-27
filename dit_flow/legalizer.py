@@ -12,7 +12,7 @@ This module implements:
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
@@ -877,6 +877,7 @@ def _stage_d_refine(
     ev: _PreparedEvaluator,
     con_n: np.ndarray,
     is_preplaced: np.ndarray,
+    preserve_bbox: bool = False,
 ) -> None:
     """Stage D: Cluster abutment snap, outer-bbox + inward compaction, and boundary flush snap."""
     n = pos.shape[0]
@@ -887,6 +888,10 @@ def _stage_d_refine(
     bound_col = con_n[:, 4].astype(np.int64)
     cur_eval = ev.eval(pos, check_ov=False, check_dims=False)
     cur_raw = cur_eval["raw_cost"]
+    bb0_xmin = float(np.min(pos[:, 0]))
+    bb0_ymin = float(np.min(pos[:, 1]))
+    bb0_xmax = float(np.max(pos[:, 0] + pos[:, 2]))
+    bb0_ymax = float(np.max(pos[:, 1] + pos[:, 3]))
 
     def _try_move(idx: int, nx: float, ny: float, require_strict: bool = False) -> bool:
         nonlocal cur_raw, cur_eval
@@ -915,6 +920,7 @@ def _stage_d_refine(
         return False
 
     # D.1: Cluster abutment snap
+    bound_u_col = bound_col
     n_clust = int(np.max(clust_col)) if clust_col.size > 0 else 0
     for g in range(1, n_clust + 1):
         grp_idx = np.flatnonzero(clust_col == g)
@@ -933,6 +939,11 @@ def _stage_d_refine(
                         continue
                     wu, hu = pos[u, 2], pos[u, 3]
                     xu, yu = pos[u, 0], pos[u, 1]
+                    cu = int(bound_u_col[u])
+                    pin_l = bool(preserve_bbox and (cu & 1) and abs(xu - bb0_xmin) < 1e-6)
+                    pin_r = bool(preserve_bbox and (cu & 2) and abs(xu + wu - bb0_xmax) < 1e-6)
+                    pin_t = bool(preserve_bbox and (cu & 4) and abs(yu + hu - bb0_ymax) < 1e-6)
+                    pin_b = bool(preserve_bbox and (cu & 8) and abs(yu - bb0_ymin) < 1e-6)
                     peers = sorted(
                         anchor_set,
                         key=lambda v: abs((pos[v, 0] + 0.5 * pos[v, 2]) - (xu + 0.5 * wu))
@@ -958,6 +969,17 @@ def _stage_d_refine(
                             (xv, yv + hv),
                         ]
                         for cx_cand, cy_cand in cands:
+                            if preserve_bbox and (
+                                cx_cand < bb0_xmin - 1e-7
+                                or cx_cand + wu > bb0_xmax + 1e-7
+                                or cy_cand < bb0_ymin - 1e-7
+                                or cy_cand + hu > bb0_ymax + 1e-7
+                                or (pin_l and abs(cx_cand - bb0_xmin) >= 1e-6)
+                                or (pin_r and abs(cx_cand + wu - bb0_xmax) >= 1e-6)
+                                or (pin_t and abs(cy_cand + hu - bb0_ymax) >= 1e-6)
+                                or (pin_b and abs(cy_cand - bb0_ymin) >= 1e-6)
+                            ):
+                                continue
                             if _try_move(u, cx_cand, cy_cand, require_strict=True):
                                 anchor_set.append(u)
                                 snapped = True
@@ -1046,16 +1068,16 @@ def _stage_d_refine(
                 obb_ymax = float(np.max(oy + oh))
 
                 # Build <= 25 smart (cand_x, cand_y) pairs
-                if code & 1:
+                if (code & 1) and not (code & 2):
                     pin_xs = [obb_xmin]
-                elif code & 2:
+                elif (code & 2) and not (code & 1):
                     pin_xs = [obb_xmax - wi]
                 else:
                     pin_xs = [xi]
 
-                if code & 4:
+                if (code & 4) and not (code & 8):
                     pin_ys = [obb_ymax - hi]
-                elif code & 8:
+                elif (code & 8) and not (code & 4):
                     pin_ys = [obb_ymin]
                 else:
                     pin_ys = [yi]
@@ -1078,11 +1100,15 @@ def _stage_d_refine(
                 # Evaluate valid non-overlapping slots (overlap check BEFORE ev.eval)
                 cand_pairs: List[Tuple[float, float]] = []
                 for cx_c in pin_xs:
+                    fx = float(cx_c)
+                    if preserve_bbox and (fx < x_min_bb - 1e-9 or fx + wi > x_max_bb + 1e-9):
+                        continue
                     for cy_c in pin_ys:
-                        if not _block_overlaps_any(
-                            float(cx_c), float(cy_c), wi, hi, ox, oy, ow, oh, tol=1e-7
-                        ):
-                            cand_pairs.append((float(cx_c), float(cy_c)))
+                        fy = float(cy_c)
+                        if preserve_bbox and (fy < y_min_bb - 1e-9 or fy + hi > y_max_bb + 1e-9):
+                            continue
+                        if not _block_overlaps_any(fx, fy, wi, hi, ox, oy, ow, oh, tol=1e-7):
+                            cand_pairs.append((fx, fy))
                         if len(cand_pairs) >= 28:
                             break
                     if len(cand_pairs) >= 28:
@@ -2225,34 +2251,13 @@ def _dit_guided_corner_pack(
     return out
 
 
-def legalize_layout(
-    raw_xywh: np.ndarray,
+def _normalize_con_and_tpos(
+    n: int,
     area: np.ndarray,
     con: np.ndarray,
-    b2b: np.ndarray,
-    p2b: np.ndarray,
-    pins: np.ndarray,
-    target_pos: Optional[np.ndarray] = None,
-    sa_steps: int = 0,
-    rng: Optional[np.random.Generator] = None,
-    order_mode: str = "auto",
-) -> List[Tuple[float, float, float, float]]:
-    """Topology-preserving legalizer guaranteeing 100% hard-constraint feasibility.
-
-    Uses Stage A shape/hard-constraint lock, DiT-Guided Tight 2D Corner-Packing
-    (``order_mode`` in ``{"auto", "bl", "bnd_wave"}``), Stage C exact fallback,
-    Stage D cluster/boundary/compaction refinement, and optional Stage E local SA.
-    """
-    if rng is None:
-        rng = np.random.default_rng(0)
-
-    pos = _to_numpy(raw_xywh, dtype=np.float64).copy()
-    if pos.ndim == 1:
-        pos = pos.reshape(-1, 4)
-    n = pos.shape[0]
-    if n == 0:
-        return []
-
+    target_pos: Optional[np.ndarray],
+) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
+    """Normalize area, constraint matrix `[n, 5]`, and optional target_pos `[n, 4]`."""
     area_arr = _to_numpy(area, dtype=np.float64)[:n]
     con_arr = _to_numpy(con, dtype=np.float64)
     if con_arr.ndim == 2 and con_arr.shape[0] >= n:
@@ -2269,20 +2274,21 @@ def legalize_layout(
         tpos_raw = _to_numpy(target_pos, dtype=np.float64)
         if tpos_raw.ndim == 2 and tpos_raw.shape[0] >= n and tpos_raw.shape[1] >= 4:
             tpos = tpos_raw[:n, :4]
+    return area_arr, con_n, tpos
 
-    bad = ~np.isfinite(pos)
-    if np.any(bad):
-        pos[bad] = 0.0
 
+def _apply_stage_a_shape_lock(
+    pos: np.ndarray,
+    area_arr: np.ndarray,
+    con_n: np.ndarray,
+    tpos: Optional[np.ndarray],
+) -> Tuple[np.ndarray, np.ndarray, List[Tuple[np.ndarray, float]]]:
+    """Enforce exact preplaced, fixed-shape, MIB uniform shape, and soft-area locks in-place."""
+    n = pos.shape[0]
     is_fixed = con_n[:, 0] != 0
     is_preplaced = con_n[:, 1] != 0
     mib_col = con_n[:, 2].astype(np.int64)
-    clust_col = con_n[:, 3].astype(np.int64)
-    bound_col = con_n[:, 4].astype(np.int64)
 
-    # -------------------------------------------------------------------------
-    # Stage A: Shape & Hard-Constraint Lock
-    # -------------------------------------------------------------------------
     cx = pos[:, 0] + 0.5 * pos[:, 2]
     cy = pos[:, 1] + 0.5 * pos[:, 3]
     w = pos[:, 2].copy()
@@ -2365,13 +2371,551 @@ def legalize_layout(
                 w[i] = math.sqrt(a_i * math.exp(lr))
                 h[i] = math.sqrt(a_i * math.exp(-lr))
 
-    orig_cx = cx.copy()
-    orig_cy = cy.copy()
-
     pos[:, 0] = cx - 0.5 * w
     pos[:, 1] = cy - 0.5 * h
     pos[:, 2] = w
     pos[:, 3] = h
+    return is_preplaced, is_fixed_shape, mib_free_groups
+
+
+def _float64_post_polish(
+    pos: np.ndarray,
+    area_arr: np.ndarray,
+    con_n: np.ndarray,
+    b2b_np: np.ndarray,
+    p2b_np: np.ndarray,
+    pins_np: np.ndarray,
+    tpos: Optional[np.ndarray],
+    s_die: float,
+) -> np.ndarray:
+    """Exact float64 shape lock, minimal residual overlap cleanup, wall snap, and cluster abutment."""
+    n = pos.shape[0]
+    if n == 0:
+        return pos
+
+    bad = ~np.isfinite(pos)
+    if np.any(bad):
+        pos[bad] = 0.0
+
+    is_preplaced, _, _ = _apply_stage_a_shape_lock(pos, area_arr, con_n, tpos)
+    clust_col = con_n[:, 3].astype(np.int64)
+    bound_col = con_n[:, 4].astype(np.int64)
+    b_i, b_j, b_w = _extract_valid_b2b(b2b_np, n)
+    p_b, px, py, p_w = _extract_valid_p2b(p2b_np, pins_np, n)
+
+    pos_area = area_arr[area_arr > 0]
+    tot_a = max(float(np.sum(pos[:, 2] * pos[:, 3])), 1e-6)
+    area_ref = max(float(np.sum(pos_area)) if pos_area.size > 0 else tot_a, 1e-6)
+    init_ev = _PreparedEvaluator(n, area_arr, con_n, b2b_np, p2b_np, pins_np, tpos, 1.0, area_ref, unclamped=True)
+    init_res = init_ev.eval(pos, check_ov=False, check_dims=False)
+    ev = _PreparedEvaluator(
+        n, area_arr, con_n, b2b_np, p2b_np, pins_np, tpos, max(init_res["hpwl"], 1e-6), area_ref, unclamped=True
+    )
+
+    # 1. Minimal local min-axis push-apart only on overlapping pairs, then selective reinsert
+    if n > 1:
+        iu, ju = np.triu_indices(n, k=1)
+        w = pos[:, 2]
+        h = pos[:, 3]
+        hw = 0.5 * w
+        hh = 0.5 * h
+        cx = pos[:, 0] + hw
+        cy = pos[:, 1] + hh
+        mov_f = (~is_preplaced).astype(np.float64)
+        ig = np.arange(n)[:, None]
+        jg = np.arange(n)[None, :]
+        share = np.where(is_preplaced[None, :], 1.0, 0.5) * mov_f[:, None]
+
+        for _p in range(40):
+            dx = cx[:, None] - cx[None, :]
+            dy = cy[:, None] - cy[None, :]
+            ov_x = (hw[:, None] + hw[None, :]) - np.abs(dx)
+            ov_y = (hh[:, None] + hh[None, :]) - np.abs(dy)
+            ov_mask = (ov_x > 1e-6) & (ov_y > 1e-6)
+            np.fill_diagonal(ov_mask, False)
+            if not np.any(ov_mask):
+                break
+            px_m = ov_mask & (ov_x <= ov_y)
+            py_m = ov_mask & (~px_m)
+            sx = np.where(np.abs(dx) > 1e-12, np.sign(dx), np.where(ig > jg, 1.0, -1.0))
+            sy = np.where(np.abs(dy) > 1e-12, np.sign(dy), np.where(ig > jg, 1.0, -1.0))
+            cntx = np.sum(px_m, axis=1).astype(np.float64)
+            cnty = np.sum(py_m, axis=1).astype(np.float64)
+            cx += np.where(cntx > 0, 0.75 * np.sum(np.where(px_m, (ov_x + 1e-5) * sx * share, 0.0), axis=1) / np.maximum(cntx ** 0.75, 1.0), 0.0) * mov_f
+            cy += np.where(cnty > 0, 0.75 * np.sum(np.where(py_m, (ov_y + 1e-5) * sy * share, 0.0), axis=1) / np.maximum(cnty ** 0.75, 1.0), 0.0) * mov_f
+
+        pos[:, 0] = cx - hw
+        pos[:, 1] = cy - hh
+
+        ovx_r = np.minimum(pos[iu, 0] + w[iu], pos[ju, 0] + w[ju]) - np.maximum(pos[iu, 0], pos[ju, 0])
+        ovy_r = np.minimum(pos[iu, 1] + h[iu], pos[ju, 1] + h[ju]) - np.maximum(pos[iu, 1], pos[ju, 1])
+        if np.any((ovx_r > 1e-6) & (ovy_r > 1e-6)):
+            orig_cx = pos[:, 0] + 0.5 * pos[:, 2]
+            orig_cy = pos[:, 1] + 0.5 * pos[:, 3]
+            _reinsert_overlapping_blocks(
+                pos, orig_cx, orig_cy, is_preplaced, clust_col, b_i, b_j, b_w, p_b, px, py, p_w
+            )
+
+    # 2. Exact float64 wall-flush snap onto active bounding box walls (eliminates float32 jitter)
+    tol_snap = 0.04 * max(s_die, 1.0)
+    b_idx = np.flatnonzero((bound_col != 0) & (~is_preplaced))
+    if b_idx.size > 0 and n > 1:
+        for _ in range(2):
+            changed = False
+            x_min_bb = float(np.min(pos[:, 0]))
+            y_min_bb = float(np.min(pos[:, 1]))
+            x_max_bb = float(np.max(pos[:, 0] + pos[:, 2]))
+            y_max_bb = float(np.max(pos[:, 1] + pos[:, 3]))
+            for i in b_idx:
+                code = int(bound_col[i])
+                xi, yi, wi, hi = float(pos[i, 0]), float(pos[i, 1]), float(pos[i, 2]), float(pos[i, 3])
+                nx, ny = xi, yi
+                if (code & 1) and not (code & 2) and 1e-12 < abs(xi - x_min_bb) <= tol_snap:
+                    nx = x_min_bb
+                elif (code & 2) and not (code & 1) and 1e-12 < abs(xi + wi - x_max_bb) <= tol_snap:
+                    nx = x_max_bb - wi
+                if (code & 8) and not (code & 4) and 1e-12 < abs(yi - y_min_bb) <= tol_snap:
+                    ny = y_min_bb
+                elif (code & 4) and not (code & 8) and 1e-12 < abs(yi + hi - y_max_bb) <= tol_snap:
+                    ny = y_max_bb - hi
+                if nx == xi and ny == yi:
+                    continue
+                other = np.ones(n, dtype=bool)
+                other[i] = False
+                ox, oy, ow, oh = pos[other, 0], pos[other, 1], pos[other, 2], pos[other, 3]
+                for cx_try, cy_try in ((nx, ny), (nx, yi), (xi, ny)):
+                    if cx_try == xi and cy_try == yi:
+                        continue
+                    if (
+                        cx_try >= x_min_bb - 1e-9
+                        and cx_try + wi <= x_max_bb + 1e-9
+                        and cy_try >= y_min_bb - 1e-9
+                        and cy_try + hi <= y_max_bb + 1e-9
+                        and not _block_overlaps_any(cx_try, cy_try, wi, hi, ox, oy, ow, oh, tol=1e-7)
+                    ):
+                        pos[i, 0] = cx_try
+                        pos[i, 1] = cy_try
+                        changed = True
+                        break
+            if not changed:
+                break
+
+    # 3. Stage D refinement with preserve_bbox=True (cluster abutment snap + compaction without bbox blowup)
+    _stage_d_refine(pos, ev, con_n, is_preplaced, preserve_bbox=True)
+
+    # 4. Final hard-constraint safety verification
+    final_eval = ev.eval(pos, check_ov=True, check_dims=True)
+    if final_eval["overlap_count"] > 0:
+        orig_cx = pos[:, 0] + 0.5 * pos[:, 2]
+        orig_cy = pos[:, 1] + 0.5 * pos[:, 3]
+        _reinsert_overlapping_blocks(
+            pos, orig_cx, orig_cy, is_preplaced, clust_col, b_i, b_j, b_w, p_b, px, py, p_w
+        )
+    return pos
+
+
+def continuous_wall_legalize_batch(
+    x1_canon: "torch.Tensor",
+    base_item: Dict[str, Any],
+    area_np: np.ndarray,
+    con_np: np.ndarray,
+    b2b_np: np.ndarray,
+    p2b_np: np.ndarray,
+    pins_np: np.ndarray,
+    target_pos_np: Optional[np.ndarray] = None,
+    n_steps: int = 180,
+    lr_x: float = 0.03,
+    lr_w: float = 0.015,
+) -> List[List[Tuple[float, float, float, float]]]:
+    """Batch-parallel Wall-Pinned Box-Constrained Continuous Legalizer (float32 Adam + float64 polish)."""
+    import torch
+    import torch.nn.functional as F
+
+    from dit_flow.geometry import Frame, project_state, state_to_norm_boxes
+    from dit_flow.physics_loss import _prim_mst_edges
+
+    K = int(x1_canon.shape[0])
+    n = min(int(x1_canon.shape[1]), int(len(area_np)))
+    if K == 0:
+        return []
+    if n == 0:
+        return [[] for _ in range(K)]
+
+    area_arr, con_n, tpos = _normalize_con_and_tpos(n, area_np, con_np, target_pos_np)
+    frame = Frame.from_tensor(base_item["frame_params"])
+    L_f = max(float(frame.L), 1e-6)
+    s_die = max(float(frame.S), 1.0)
+
+    if n == 1:
+        results: List[List[Tuple[float, float, float, float]]] = []
+        with torch.no_grad():
+            boxes1 = state_to_norm_boxes(
+                x1_canon[:, :1, :].float(),
+                base_item["eff_area_norm"][:1].unsqueeze(0).expand(K, 1).to(x1_canon.device),
+                base_item["is_fixed_shape"][:1].unsqueeze(0).expand(K, 1).to(x1_canon.device),
+                base_item["fixed_wh_norm"][:1].unsqueeze(0).expand(K, 1, 2).to(x1_canon.device),
+                torch.ones((K, 1), device=x1_canon.device, dtype=torch.bool),
+            ).cpu().numpy().astype(np.float64)
+        for k in range(K):
+            w0 = boxes1[k, 0, 2] * L_f
+            h0 = boxes1[k, 0, 3] * L_f
+            x0 = boxes1[k, 0, 0] * L_f + frame.ox - 0.5 * w0
+            y0 = boxes1[k, 0, 1] * L_f + frame.oy - 0.5 * h0
+            pos_k = np.array([[x0, y0, w0, h0]], dtype=np.float64)
+            _apply_stage_a_shape_lock(pos_k, area_arr, con_n, tpos)
+            results.append([(float(row[0]), float(row[1]), float(row[2]), float(row[3])) for row in pos_k])
+        return results
+
+    dev = x1_canon.device
+    dtype = torch.float32
+
+    mask = torch.ones((K, n), device=dev, dtype=torch.bool)
+    eff_a = base_item["eff_area_norm"][:n].to(device=dev, dtype=dtype).unsqueeze(0).expand(K, n)
+    is_prep = base_item["is_preplaced"][:n].to(device=dev, dtype=torch.bool).unsqueeze(0).expand(K, n)
+    is_fix = base_item["is_fixed_shape"][:n].to(device=dev, dtype=torch.bool).unsqueeze(0).expand(K, n)
+    fxy = base_item["fixed_xy_norm"][:n].to(device=dev, dtype=dtype).unsqueeze(0).expand(K, n, 2)
+    flr = base_item["fixed_log_r"][:n].to(device=dev, dtype=dtype).unsqueeze(0).expand(K, n)
+    fwh = base_item["fixed_wh_norm"][:n].to(device=dev, dtype=dtype).unsqueeze(0).expand(K, n, 2)
+    mib_free = base_item["mib_free_id"][:n].to(device=dev, dtype=torch.long).unsqueeze(0).expand(K, n)
+
+    b2b_w = base_item["b2b_w_mat"][:n, :n].to(device=dev, dtype=dtype).unsqueeze(0).expand(K, n, n)
+    p2b_idx_1 = base_item["p2b_block_idx"].to(device=dev, dtype=torch.long)
+    if p2b_idx_1.numel() > 0:
+        P = int(p2b_idx_1.numel())
+        p2b_idx = p2b_idx_1.clamp(0, n - 1).unsqueeze(0).expand(K, P)
+        p2b_px = base_item["p2b_pin_xy_norm"][:, 0].to(device=dev, dtype=dtype).unsqueeze(0).expand(K, P)
+        p2b_py = base_item["p2b_pin_xy_norm"][:, 1].to(device=dev, dtype=dtype).unsqueeze(0).expand(K, P)
+        p2b_w = base_item["p2b_weight"].to(device=dev, dtype=dtype).unsqueeze(0).expand(K, P)
+        has_p2b = True
+    else:
+        has_p2b = False
+
+    eye_n = torch.eye(n, device=dev, dtype=torch.bool).unsqueeze(0)
+    pair_bool = (~eye_n).expand(K, n, n)
+    pair_f = pair_bool.to(dtype=dtype)
+    tot_eff = eff_a.sum(dim=1).clamp_min(1e-4)
+
+    # Opposite-side & corner-collision safe wall pinning masks
+    bcode0 = base_item["boundary_code"][:n].to(dtype=torch.long).cpu().numpy()
+    is_prep0 = con_n[:, 1] != 0
+    mov0 = ~is_prep0
+    can_L = ((bcode0 & 1) != 0) & ((bcode0 & 2) == 0) & mov0
+    can_R = ((bcode0 & 2) != 0) & ((bcode0 & 1) == 0) & mov0
+    can_T = ((bcode0 & 4) != 0) & ((bcode0 & 8) == 0) & mov0
+    can_B = ((bcode0 & 8) != 0) & ((bcode0 & 4) == 0) & mov0
+
+    # Ensure at most one movable block per corner pair is double-pinned to the same corner
+    corner_seen: Dict[Tuple[int, int], int] = {}
+    corner_order = np.argsort(-area_arr)
+    for idx_c in corner_order:
+        if not mov0[idx_c]:
+            continue
+        hx = 1 if can_L[idx_c] else (2 if can_R[idx_c] else 0)
+        hy = 4 if can_T[idx_c] else (8 if can_B[idx_c] else 0)
+        if hx != 0 and hy != 0:
+            key_c = (hx, hy)
+            if key_c in corner_seen:
+                can_T[idx_c] = False
+                can_B[idx_c] = False
+            else:
+                corner_seen[key_c] = int(idx_c)
+
+    mov = torch.tensor(mov0, device=dev, dtype=torch.bool).unsqueeze(0).expand(K, n)
+    m_L = torch.tensor(can_L, device=dev, dtype=torch.bool).unsqueeze(0).expand(K, n)
+    m_R = torch.tensor(can_R, device=dev, dtype=torch.bool).unsqueeze(0).expand(K, n)
+    m_T = torch.tensor(can_T, device=dev, dtype=torch.bool).unsqueeze(0).expand(K, n)
+    m_B = torch.tensor(can_B, device=dev, dtype=torch.bool).unsqueeze(0).expand(K, n)
+
+    # Exact float64 preplaced bounds mapped to canonical normalized coordinates
+    prep_idx = np.flatnonzero(is_prep0)
+    has_p = bool(prep_idx.size > 0 and tpos is not None)
+    if has_p:
+        assert tpos is not None
+        px0_r = float(np.min(tpos[prep_idx, 0]))
+        px1_r = float(np.max(tpos[prep_idx, 0] + tpos[prep_idx, 2]))
+        py0_r = float(np.min(tpos[prep_idx, 1]))
+        py1_r = float(np.max(tpos[prep_idx, 1] + tpos[prep_idx, 3]))
+        p_xl = torch.full((K,), (px0_r - frame.ox) / L_f, device=dev, dtype=dtype)
+        p_xr = torch.full((K,), (px1_r - frame.ox) / L_f, device=dev, dtype=dtype)
+        p_yb = torch.full((K,), (py0_r - frame.oy) / L_f, device=dev, dtype=dtype)
+        p_yt = torch.full((K,), (py1_r - frame.oy) / L_f, device=dev, dtype=dtype)
+    else:
+        p_xl = torch.zeros((K,), device=dev, dtype=dtype)
+        p_xr = torch.zeros((K,), device=dev, dtype=dtype)
+        p_yb = torch.zeros((K,), device=dev, dtype=dtype)
+        p_yt = torch.zeros((K,), device=dev, dtype=dtype)
+
+    x_init_k = x1_canon[:, :n, :].detach().to(device=dev, dtype=dtype)
+    with torch.no_grad():
+        xs0 = project_state(x_init_k, mask, is_prep, is_fix, fxy, flr, mib_free)
+        b0 = state_to_norm_boxes(xs0, eff_a, is_fix, fwh, mask)
+        xl0 = (b0[..., 0] - 0.5 * b0[..., 2]).min(dim=1).values
+        xr0 = (b0[..., 0] + 0.5 * b0[..., 2]).max(dim=1).values
+        yb0 = (b0[..., 1] - 0.5 * b0[..., 3]).min(dim=1).values
+        yt0 = (b0[..., 1] + 0.5 * b0[..., 3]).max(dim=1).values
+        if has_p:
+            xl0 = torch.minimum(xl0, p_xl)
+            xr0 = torch.maximum(xr0, p_xr)
+            yb0 = torch.minimum(yb0, p_yb)
+            yt0 = torch.maximum(yt0, p_yt)
+        cx_w = 0.5 * (xl0 + xr0)
+        cy_w = 0.5 * (yb0 + yt0)
+        hw_w = 0.5 * (xr0 - xl0).clamp_min(1e-2) * 1.04
+        hh_w = 0.5 * (yt0 - yb0).clamp_min(1e-2) * 1.04
+        walls_init = torch.stack([cx_w - hw_w, cx_w + hw_w, cy_w - hh_w, cy_w + hh_w], dim=-1)
+        if has_p:
+            walls_init[:, 0] = torch.minimum(walls_init[:, 0], p_xl - 0.01)
+            walls_init[:, 1] = torch.maximum(walls_init[:, 1], p_xr + 0.01)
+            walls_init[:, 2] = torch.minimum(walls_init[:, 2], p_yb - 0.01)
+            walls_init[:, 3] = torch.maximum(walls_init[:, 3], p_yt + 0.01)
+
+        bcx0, bcy0 = b0[..., 0], b0[..., 1]
+        h_b2b0 = 0.5 * (
+            b2b_w * ((bcx0.unsqueeze(2) - bcx0.unsqueeze(1)).abs() + (bcy0.unsqueeze(2) - bcy0.unsqueeze(1)).abs())
+        ).sum(dim=(1, 2))
+        if has_p2b:
+            h_p2b0 = (
+                p2b_w * ((torch.gather(bcx0, 1, p2b_idx) - p2b_px).abs() + (torch.gather(bcy0, 1, p2b_idx) - p2b_py).abs())
+            ).sum(dim=1)
+        else:
+            h_p2b0 = torch.zeros((K,), device=dev, dtype=dtype)
+        hpwl_scale = (h_b2b0 + h_p2b0).clamp_min(1e-4)
+
+    # Precompute cluster index groups (identical across K canonical states)
+    clust_id0 = base_item["cluster_id"][:n].long().cpu()
+    clust_groups_idx: List[List[int]] = []
+    max_c = int(clust_id0.max().item()) if clust_id0.numel() > 0 else 0
+    for g in range(1, max_c + 1):
+        g_members = torch.nonzero(clust_id0 == g, as_tuple=False).squeeze(-1).tolist()
+        if len(g_members) >= 2:
+            clust_groups_idx.append(g_members)
+
+    x_param = xs0.clone().detach().requires_grad_(True)
+    walls_param = walls_init.clone().detach().requires_grad_(True)
+    opt = torch.optim.Adam(
+        [
+            {"params": [x_param], "lr": lr_x},
+            {"params": [walls_param], "lr": lr_w},
+        ]
+    )
+
+    def _proj(xp: "torch.Tensor", wp: "torch.Tensor") -> Tuple["torch.Tensor", ...]:
+        xs = project_state(xp, mask, is_prep, is_fix, fxy, flr, mib_free)
+        boxes = state_to_norm_boxes(xs, eff_a, is_fix, fwh, mask)
+        cx, cy, w, h = boxes[..., 0], boxes[..., 1], boxes[..., 2], boxes[..., 3]
+
+        max_w = w.max(dim=1).values
+        max_h = h.max(dim=1).values
+        XL = torch.minimum(wp[:, 0], p_xl) if has_p else wp[:, 0]
+        XR = torch.maximum(wp[:, 1], p_xr) if has_p else wp[:, 1]
+        YB = torch.minimum(wp[:, 2], p_yb) if has_p else wp[:, 2]
+        YT = torch.maximum(wp[:, 3], p_yt) if has_p else wp[:, 3]
+        XR = torch.maximum(XR, XL + max_w + 1e-3)
+        YT = torch.maximum(YT, YB + max_h + 1e-3)
+
+        lo_x = XL[:, None] + 0.5 * w
+        hi_x = XR[:, None] - 0.5 * w
+        lo_y = YB[:, None] + 0.5 * h
+        hi_y = YT[:, None] - 0.5 * h
+
+        cx = torch.where(mov, torch.minimum(torch.maximum(cx, lo_x), hi_x), cx)
+        cy = torch.where(mov, torch.minimum(torch.maximum(cy, lo_y), hi_y), cy)
+        cx = torch.where(m_L, lo_x, cx)
+        cx = torch.where(m_R, hi_x, cx)
+        cy = torch.where(m_B, lo_y, cy)
+        cy = torch.where(m_T, hi_y, cy)
+        return cx, cy, w, h, XL, XR, YB, YT
+
+    best_score = [float("inf")] * K
+    best_boxes = [None] * K  # type: ignore[var-annotated]
+    best_walls = [None] * K  # type: ignore[var-annotated]
+
+    mst_b_t: Optional["torch.Tensor"] = None
+    mst_u_t: Optional["torch.Tensor"] = None
+    mst_v_t: Optional["torch.Tensor"] = None
+
+    total_steps = max(1, int(n_steps))
+    for step in range(total_steps):
+        frac = step / float(max(1, total_steps - 1))
+        lr_mult = 0.03 + 0.97 * 0.5 * (1.0 + math.cos(math.pi * frac))
+        opt.param_groups[0]["lr"] = lr_x * lr_mult
+        opt.param_groups[1]["lr"] = lr_w * lr_mult
+
+        opt.zero_grad(set_to_none=True)
+        cx, cy, w, h, XL, XR, YB, YT = _proj(x_param, walls_param)
+
+        # Uniform positive overlap margin across ALL pairs so clusters stay safely disjoint in Adam
+        margin = 0.002 * (1.0 - 0.925 * frac)
+        sep_x = (cx.unsqueeze(2) - cx.unsqueeze(1)).abs() - 0.5 * (w.unsqueeze(2) + w.unsqueeze(1))
+        sep_y = (cy.unsqueeze(2) - cy.unsqueeze(1)).abs() - 0.5 * (h.unsqueeze(2) + h.unsqueeze(1))
+        ov_x = F.relu(-sep_x + margin)
+        ov_y = F.relu(-sep_y + margin)
+
+        ov_area = 0.5 * (ov_x * ov_y * pair_f).sum(dim=(1, 2)) / tot_eff
+        active_ov = ((ov_x > 0.0) & (ov_y > 0.0)).to(dtype=dtype) * pair_f
+        ov_depth = 0.5 * (torch.minimum(ov_x, ov_y) * active_ov).sum(dim=(1, 2)) / float(n)
+
+        wall_area = ((XR - XL) * (YT - YB)) / tot_eff
+
+        h_b2b = 0.5 * (
+            b2b_w * ((cx.unsqueeze(2) - cx.unsqueeze(1)).abs() + (cy.unsqueeze(2) - cy.unsqueeze(1)).abs())
+        ).sum(dim=(1, 2))
+        if has_p2b:
+            h_p2b = (
+                p2b_w * ((torch.gather(cx, 1, p2b_idx) - p2b_px).abs() + (torch.gather(cy, 1, p2b_idx) - p2b_py).abs())
+            ).sum(dim=1)
+        else:
+            h_p2b = torch.zeros((K,), device=dev, dtype=dtype)
+        hpwl_loss = (h_b2b + h_p2b) / hpwl_scale
+
+        # Cached Prim MST cluster attraction (refreshed every 10 steps)
+        if clust_groups_idx:
+            gap_x = F.relu(sep_x)
+            gap_y = F.relu(sep_y)
+            e_eps = 0.01
+            edge_c = torch.minimum(gap_x + F.relu(sep_y + e_eps), gap_y + F.relu(sep_x + e_eps))
+            if step % 10 == 0 or mst_b_t is None:
+                edge_cpu = edge_c.detach().cpu()
+                b_list: List[int] = []
+                u_list: List[int] = []
+                v_list: List[int] = []
+                for bk in range(K):
+                    ec_k = edge_cpu[bk]
+                    for g_members in clust_groups_idx:
+                        idx_t = torch.tensor(g_members, dtype=torch.long)
+                        sub_w = ec_k[idx_t][:, idx_t].tolist()
+                        edges = _prim_mst_edges(sub_w)
+                        for eu, ev_i in edges:
+                            b_list.append(bk)
+                            u_list.append(g_members[eu])
+                            v_list.append(g_members[ev_i])
+                if b_list:
+                    mst_b_t = torch.tensor(b_list, device=dev, dtype=torch.long)
+                    mst_u_t = torch.tensor(u_list, device=dev, dtype=torch.long)
+                    mst_v_t = torch.tensor(v_list, device=dev, dtype=torch.long)
+                else:
+                    mst_b_t = torch.empty(0, device=dev, dtype=torch.long)
+                    mst_u_t = torch.empty(0, device=dev, dtype=torch.long)
+                    mst_v_t = torch.empty(0, device=dev, dtype=torch.long)
+
+            if mst_b_t is not None and mst_b_t.numel() > 0:
+                mst_vals = edge_c[mst_b_t, mst_u_t, mst_v_t]
+                grp_loss = torch.zeros((K,), device=dev, dtype=dtype).scatter_add(0, mst_b_t, mst_vals)
+            else:
+                grp_loss = torch.zeros((K,), device=dev, dtype=dtype)
+        else:
+            grp_loss = torch.zeros((K,), device=dev, dtype=dtype)
+
+        # Track best zero-overlap iterate in last 25% of optimization
+        if frac >= 0.75:
+            with torch.no_grad():
+                ov_cnt_k = ((sep_x < -1e-5) & (sep_y < -1e-5) & pair_bool).sum(dim=(1, 2))
+                score_k = wall_area + 0.5 * hpwl_loss
+                cur_boxes_k = torch.stack([cx, cy, w, h], dim=-1)
+                cur_walls_k = torch.stack([XL, XR, YB, YT], dim=-1)
+                for bk in range(K):
+                    if int(ov_cnt_k[bk].item()) == 0:
+                        sc_v = float(score_k[bk].item())
+                        if sc_v < best_score[bk]:
+                            best_score[bk] = sc_v
+                            best_boxes[bk] = cur_boxes_k[bk].detach().cpu().numpy()
+                            best_walls[bk] = cur_walls_k[bk].detach().cpu().numpy()
+
+        w_ov = 25.0 + 750.0 * (frac * frac)
+        w_depth = 8.0 + 280.0 * (frac * frac)
+        w_grp = 3.0 if frac < 0.75 else (3.0 - 2.5 * ((frac - 0.75) / 0.25))
+
+        total_obj = (w_ov * ov_area + w_depth * ov_depth + 4.0 * wall_area + 2.5 * hpwl_loss + w_grp * grp_loss).sum()
+        total_obj.backward()
+        opt.step()
+
+    with torch.no_grad():
+        cx_f, cy_f, w_f, h_f, XL_f, XR_f, YB_f, YT_f = _proj(x_param, walls_param)
+        fin_boxes_np = torch.stack([cx_f, cy_f, w_f, h_f], dim=-1).cpu().numpy()
+        fin_walls_np = torch.stack([XL_f, XR_f, YB_f, YT_f], dim=-1).cpu().numpy()
+
+    layouts: List[List[Tuple[float, float, float, float]]] = []
+    for bk in range(K):
+        b_norm = (best_boxes[bk] if best_boxes[bk] is not None else fin_boxes_np[bk]).astype(np.float64)
+        w_norm = (best_walls[bk] if best_walls[bk] is not None else fin_walls_np[bk]).astype(np.float64)
+
+        pos_k = np.empty((n, 4), dtype=np.float64)
+        pos_k[:, 2] = b_norm[:, 2] * L_f
+        pos_k[:, 3] = b_norm[:, 3] * L_f
+        pos_k[:, 0] = b_norm[:, 0] * L_f + frame.ox - 0.5 * pos_k[:, 2]
+        pos_k[:, 1] = b_norm[:, 1] * L_f + frame.oy - 0.5 * pos_k[:, 3]
+
+        # Lock exact shapes in float64 first, then snap wall-pinned blocks to exact wall coordinates
+        _apply_stage_a_shape_lock(pos_k, area_arr, con_n, tpos)
+        xl_r = w_norm[0] * L_f + frame.ox
+        xr_r = w_norm[1] * L_f + frame.ox
+        yb_r = w_norm[2] * L_f + frame.oy
+        yt_r = w_norm[3] * L_f + frame.oy
+        if has_p:
+            xl_r = min(xl_r, float(np.min(pos_k[prep_idx, 0])))
+            xr_r = max(xr_r, float(np.max(pos_k[prep_idx, 0] + pos_k[prep_idx, 2])))
+            yb_r = min(yb_r, float(np.min(pos_k[prep_idx, 1])))
+            yt_r = max(yt_r, float(np.max(pos_k[prep_idx, 1] + pos_k[prep_idx, 3])))
+
+        pos_k[can_L, 0] = xl_r
+        pos_k[can_R, 0] = xr_r - pos_k[can_R, 2]
+        pos_k[can_B, 1] = yb_r
+        pos_k[can_T, 1] = yt_r - pos_k[can_T, 3]
+
+        pos_k = _float64_post_polish(pos_k, area_arr, con_n, b2b_np, p2b_np, pins_np, tpos, s_die)
+        layouts.append([(float(row[0]), float(row[1]), float(row[2]), float(row[3])) for row in pos_k])
+
+    return layouts
+
+
+def legalize_layout(
+    raw_xywh: np.ndarray,
+    area: np.ndarray,
+    con: np.ndarray,
+    b2b: np.ndarray,
+    p2b: np.ndarray,
+    pins: np.ndarray,
+    target_pos: Optional[np.ndarray] = None,
+    sa_steps: int = 0,
+    rng: Optional[np.random.Generator] = None,
+    order_mode: str = "auto",
+) -> List[Tuple[float, float, float, float]]:
+    """Topology-preserving legalizer guaranteeing 100% hard-constraint feasibility.
+
+    Uses Stage A shape/hard-constraint lock, DiT-Guided Tight 2D Corner-Packing
+    (``order_mode`` in ``{"auto", "bl", "bnd_wave"}``), Stage C exact fallback,
+    Stage D cluster/boundary/compaction refinement, and optional Stage E local SA.
+    """
+    if rng is None:
+        rng = np.random.default_rng(0)
+
+    pos = _to_numpy(raw_xywh, dtype=np.float64).copy()
+    if pos.ndim == 1:
+        pos = pos.reshape(-1, 4)
+    n = pos.shape[0]
+    if n == 0:
+        return []
+
+    area_arr, con_n, tpos = _normalize_con_and_tpos(n, area, con, target_pos)
+
+    bad = ~np.isfinite(pos)
+    if np.any(bad):
+        pos[bad] = 0.0
+
+    clust_col = con_n[:, 3].astype(np.int64)
+    bound_col = con_n[:, 4].astype(np.int64)
+    mib_col = con_n[:, 2].astype(np.int64)
+
+    # -------------------------------------------------------------------------
+    # Stage A: Shape & Hard-Constraint Lock
+    # -------------------------------------------------------------------------
+    is_preplaced, is_fixed_shape, mib_free_groups = _apply_stage_a_shape_lock(
+        pos, area_arr, con_n, tpos
+    )
+    w = pos[:, 2].copy()
+    h = pos[:, 3].copy()
+    orig_cx = pos[:, 0] + 0.5 * w
+    orig_cy = pos[:, 1] + 0.5 * h
 
     b_i, b_j, b_w = _extract_valid_b2b(b2b, n)
     p_b, px, py, p_w = _extract_valid_p2b(p2b, pins, n)

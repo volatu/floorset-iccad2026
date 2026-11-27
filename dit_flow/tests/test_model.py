@@ -351,6 +351,70 @@ class TestDiTFlowModel(unittest.TestCase):
             )
             _assert_hard_constraints(self, x_gen, batch)
 
+    def test_sample_ode_guidance_t_min_and_inpaint_mask(self) -> None:
+        batch = _make_synthetic_batch()
+        model = PairBiasedDiT(DiTConfig.small()).eval()
+        phys_fn = DifferentiablePhysicsLoss()
+        calls = {"count": 0}
+
+        def _counting_guidance(x1_hat: torch.Tensor, b: Dict[str, torch.Tensor]) -> torch.Tensor:
+            calls["count"] += 1
+            boxes = state_to_norm_boxes(
+                x1_hat, b["eff_area_norm"], b["is_fixed_shape"], b["fixed_wh_norm"], b["mask"]
+            )
+            loss, _ = phys_fn(boxes, b)
+            return loss
+
+        # With num_steps=4 and t_start=0.0, max predictor t is < 0.99 so guidance_t_min=0.99 must skip all calls
+        x_un = sample_ode(
+            model, batch, num_steps=4, solver="heun", time_power=1.5,
+            guidance_fn=None, guidance_scale=0.0, generator=torch.Generator().manual_seed(9),
+        )
+        x_skip = sample_ode(
+            model, batch, num_steps=4, solver="heun", time_power=1.5,
+            guidance_fn=_counting_guidance, guidance_scale=0.05, guidance_t_min=0.99,
+            generator=torch.Generator().manual_seed(9),
+        )
+        self.assertEqual(calls["count"], 0)
+        self.assertTrue(torch.allclose(x_un, x_skip, atol=1e-6))
+
+        # Test inpaint_mask preserves known nodes strictly at inpaint_x1 while free nodes evolve
+        B, N = batch["mask"].shape
+        mask = batch["mask"].bool()
+        inpaint_x1 = batch["x1_target"].clone()
+        inpaint_mask = torch.zeros((B, N), dtype=torch.bool)
+        inpaint_mask[0, :3] = True
+        inpaint_mask[1, :2] = True
+        inpaint_mask = inpaint_mask & mask
+        free_movable = mask & (~inpaint_mask) & (~batch["is_preplaced"].bool())
+
+        gen = torch.Generator().manual_seed(13)
+        x0 = sample_prior(batch, generator=gen)
+        t0 = 0.5
+        x_init = (1.0 - t0) * x0 + t0 * inpaint_x1
+        x_rep = sample_ode(
+            model,
+            batch,
+            num_steps=4,
+            solver="heun",
+            time_power=1.5,
+            t_start=t0,
+            x_init=x_init,
+            x1_self_cond_init=inpaint_x1,
+            inpaint_mask=inpaint_mask,
+            inpaint_x1=inpaint_x1,
+            inpaint_x0=x0,
+            generator=gen,
+        )
+        _assert_hard_constraints(self, x_rep, batch)
+        self.assertTrue(
+            torch.allclose(x_rep[inpaint_mask, :2], inpaint_x1[inpaint_mask, :2], atol=1e-5)
+        )
+        self.assertGreater(
+            float((x_rep[free_movable, :2] - inpaint_x1[free_movable, :2]).abs().max().item()),
+            1e-5,
+        )
+
     def test_overfit_and_checkpoint_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             out_dir = Path(tmpdir) / "ckpt"
