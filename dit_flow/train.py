@@ -225,6 +225,52 @@ def evaluate_loader(
     return float(sum(losses) / len(losses))
 
 
+@torch.no_grad()
+def evaluate_stage2_physics(
+    model: PairBiasedDiT,
+    val_loader: Optional[DataLoader],
+    physics_fn: DifferentiablePhysicsLoss,
+    max_batches: int = 8,
+    device: torch.device = torch.device("cpu"),
+    unroll_steps: int = 2,
+    seed: int = 123,
+) -> Optional[Dict[str, float]]:
+    if val_loader is None:
+        return None
+    was_training = model.training
+    model.eval()
+    gen = torch.Generator(device=device).manual_seed(seed)
+    acc: Dict[str, List[float]] = {
+        "physics_loss": [],
+        "hpwl_loss": [],
+        "area_loss": [],
+        "overlap_loss": [],
+        "boundary_loss": [],
+        "grouping_loss": [],
+    }
+    for idx, batch in enumerate(val_loader):
+        if idx >= max_batches:
+            break
+        batch = move_batch_to_device(batch, device)
+        _, comp = _compute_stage2_loss(
+            model,
+            physics_fn,
+            batch,
+            fm_anchor_weight=0.0,
+            phys_weight=1.0,
+            unroll_steps=unroll_steps,
+            generator=gen,
+        )
+        for k in acc:
+            if k in comp:
+                acc[k].append(float(comp[k]))
+    if was_training:
+        model.train()
+    if not acc["physics_loss"]:
+        return None
+    return {k: float(sum(v) / max(len(v), 1)) for k, v in acc.items()}
+
+
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Train PairBiasedDiT + Flow Matching")
     p.add_argument("--mode", choices=["overfit", "stage1", "stage2"], default="stage1")
@@ -248,6 +294,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--max-samples", type=int, default=None)
     p.add_argument("--fm-anchor-weight", type=float, default=0.25)
     p.add_argument("--phys-weight", type=float, default=1.0)
+    p.add_argument("--w-hpwl", type=float, default=1.0)
+    p.add_argument("--w-area", type=float, default=1.0)
+    p.add_argument("--w-overlap", type=float, default=5.0)
+    p.add_argument("--w-boundary", type=float, default=1.0)
+    p.add_argument("--w-grouping", type=float, default=2.0)
     p.add_argument("--unroll-steps", type=int, default=0)
     p.add_argument("--warmup-steps", type=int, default=-1, help="LR warmup steps (-1=auto 5% for stage1/2)")
     p.add_argument("--min-lr-ratio", type=float, default=0.05)
@@ -365,7 +416,18 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             if ckpt_resume.get("val_loss") is not None:
                 best_val = float(ckpt_resume["val_loss"])
 
-    physics_fn = DifferentiablePhysicsLoss().to(device) if args.mode == "stage2" else None
+    physics_fn = (
+        DifferentiablePhysicsLoss(
+            w_hpwl=args.w_hpwl,
+            w_area=args.w_area,
+            w_overlap=args.w_overlap,
+            w_boundary=args.w_boundary,
+            w_grouping=args.w_grouping,
+            linear_boundary=True,
+        ).to(device)
+        if args.mode == "stage2"
+        else None
+    )
     scaler = torch.amp.GradScaler("cuda") if (args.amp == "fp16" and device.type == "cuda") else None
 
     train_gen = torch.Generator(device=device).manual_seed(args.seed + 100)
@@ -462,7 +524,21 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             )
             if val_loss is not None:
                 final_eval_loss = val_loss
-            metric_for_best = val_loss if val_loss is not None else metrics["loss"]
+            val_phys_dict = None
+            if args.mode == "stage2" and physics_fn is not None and val_loader is not None:
+                val_phys_dict = evaluate_stage2_physics(
+                    eval_model,
+                    val_loader,
+                    physics_fn,
+                    max_batches=8,
+                    device=device,
+                    unroll_steps=args.unroll_steps,
+                    seed=args.seed + 999,
+                )
+            if args.mode == "stage2" and val_phys_dict is not None:
+                metric_for_best = val_phys_dict["physics_loss"]
+            else:
+                metric_for_best = val_loss if val_loss is not None else metrics["loss"]
             elapsed = time.time() - t0
             msg = (
                 f"[step {step:6d}] mode={args.mode} train_loss={metrics['loss']:.5f}"
@@ -475,8 +551,16 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
                     f" hpwl={metrics['hpwl_loss']:.4f}"
                     f" area={metrics['area_loss']:.4f}"
                     f" ov={metrics['overlap_loss']:.4f}"
+                    f" bnd={metrics['boundary_loss']:.4f}"
                     f" grp={metrics['grouping_loss']:.4f}"
                 )
+                if val_phys_dict is not None:
+                    msg += (
+                        f" | val_phys={val_phys_dict['physics_loss']:.4f}"
+                        f" (ov={val_phys_dict['overlap_loss']:.4f}"
+                        f" bnd={val_phys_dict['boundary_loss']:.4f}"
+                        f" area={val_phys_dict['area_loss']:.4f})"
+                    )
             print(msg, flush=True)
 
             if metric_for_best < best_val:

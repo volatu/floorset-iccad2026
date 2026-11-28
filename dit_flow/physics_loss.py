@@ -53,6 +53,7 @@ class DifferentiablePhysicsLoss(nn.Module):
         area_tau: float = 0.02,
         boundary_beta: float = 0.05,
         edge_eps: float = 1e-3,
+        linear_boundary: bool = True,
     ):
         super().__init__()
         self.w_hpwl = w_hpwl
@@ -63,6 +64,7 @@ class DifferentiablePhysicsLoss(nn.Module):
         self.area_tau = area_tau
         self.boundary_beta = boundary_beta
         self.edge_eps = edge_eps
+        self.linear_boundary = bool(linear_boundary)
 
     def forward(
         self,
@@ -164,13 +166,21 @@ class DifferentiablePhysicsLoss(nn.Module):
         m_T = ((bcode & 4) != 0) & mask
         m_B = ((bcode & 8) != 0) & mask
 
-        zeros_bn = torch.zeros_like(d_L)
-        b_err = (
-            F.smooth_l1_loss(d_L, zeros_bn, beta=self.boundary_beta, reduction="none") * m_L.to(dtype=dtype)
-            + F.smooth_l1_loss(d_R, zeros_bn, beta=self.boundary_beta, reduction="none") * m_R.to(dtype=dtype)
-            + F.smooth_l1_loss(d_T, zeros_bn, beta=self.boundary_beta, reduction="none") * m_T.to(dtype=dtype)
-            + F.smooth_l1_loss(d_B, zeros_bn, beta=self.boundary_beta, reduction="none") * m_B.to(dtype=dtype)
-        )
+        if self.linear_boundary:
+            b_err = (
+                d_L * m_L.to(dtype=dtype)
+                + d_R * m_R.to(dtype=dtype)
+                + d_T * m_T.to(dtype=dtype)
+                + d_B * m_B.to(dtype=dtype)
+            )
+        else:
+            zeros_bn = torch.zeros_like(d_L)
+            b_err = (
+                F.smooth_l1_loss(d_L, zeros_bn, beta=self.boundary_beta, reduction="none") * m_L.to(dtype=dtype)
+                + F.smooth_l1_loss(d_R, zeros_bn, beta=self.boundary_beta, reduction="none") * m_R.to(dtype=dtype)
+                + F.smooth_l1_loss(d_T, zeros_bn, beta=self.boundary_beta, reduction="none") * m_T.to(dtype=dtype)
+                + F.smooth_l1_loss(d_B, zeros_bn, beta=self.boundary_beta, reduction="none") * m_B.to(dtype=dtype)
+            )
         n_b_per_sample = has_b.sum(dim=1)
         has_any_b = (n_b_per_sample > 0).to(dtype=dtype)
         b_sample = b_err.sum(dim=1) / n_b_per_sample.clamp_min(1).to(dtype=dtype)
