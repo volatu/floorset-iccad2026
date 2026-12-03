@@ -6,22 +6,72 @@ This repository is built on [IntelLabs/FloorSet](https://github.com/IntelLabs/Fl
 
 ---
 
-## Method Overview
+## Architecture
 
-1. **Hard-Constraint-Aware Continuous Representation (`dit_flow/geometry.py`, `dit_flow/data.py`)**
-   - Diffuses 3 continuous variables per block in normalized frame coordinates: `(cx, cy, log(w/h))`.
-   - Hard constraints are enforced by parameterization across training and inference (`0` MIB violations):
-     - **Soft blocks**: $w = \sqrt{a e^{\log r}},\ h = \sqrt{a e^{-\log r}}$ (exact target area).
-     - **MIB groups**: shared `log(w/h)` across group members.
-     - **Fixed blocks**: locked `(w, h)`, only `(cx, cy)` diffused.
-     - **Preplaced blocks**: pinned at ground-truth `(x, y, w, h)` across all flow timesteps.
-2. **Pair-Biased DiT + Flow Matching (`dit_flow/model.py`, `dit_flow/flow.py`, `dit_flow/physics_loss.py`)**
-   - Full self-attention Transformer with AdaLN-Zero timestep conditioning and $N \times N$ pairwise attention bias encoding static netlist/group topology (`b2b`, same-cluster, same-MIB) and dynamic geometric relations (relative offsets, edge gaps, pairwise overlap).
-   - Trained with $x_1$-prediction Rectified Flow (Stage 1), differentiable physics fine-tuning (Stage 2: HPWL, bbox area, overlap, linear boundary distance, and cluster compactness), and **Best-of-N self-distillation** (`dit_flow/self_distill.py`).
-3. **Inference, Continuous Legalization & Light-SA (`iccad2026contest/my_optimizer_dit.py`, `dit_flow/legalizer.py`)**
-   - Parallel Best-of-$K$ Heun ODE sampling (15 steps) with **exact D4 symmetry TTA** (and optional late-ODE physics guidance / RePaint).
-   - **Wall-pinned continuous legalizer**: Adam-based overlap removal and boundary/cluster alignment near the DiT output, followed by topology-preserving corner-packing legalization.
-   - **Targeted light-SA**: short 200-step local SA polish on the top proxy candidates (`top_sa=2`) with official hard-constraint verification.
+### End-to-End Pipeline
+
+```mermaid
+flowchart LR
+  In["Problem Inputs<br/>(area, con, b2b, p2b, pins, target_pos)"] --> Norm["Canonical Frame &<br/>D4 TTA Batch (K samples)"]
+  Norm --> ODE["Pair-Biased DiT<br/>15-step Heun ODE (x1-pred)"]
+  ODE --> InvD4["Inverse D4 &<br/>project_state()"]
+  InvD4 --> ContLeg["Wall-Pinned Continuous<br/>Legalizer (Adam, 180 steps)"]
+  InvD4 --> PackLeg["Topology-Preserving<br/>Corner-Packing Legalizer"]
+  ContLeg --> Rank["fast_eval_proxy<br/>Candidate Ranking"]
+  PackLeg --> Rank
+  Rank --> SA["Targeted Light-SA<br/>(top-2 candidates, 200 steps)"]
+  SA --> Out["Verified Floorplan<br/>(0 hard violations)"]
+```
+
+### 1. State Space & Hard-Constraint Parameterization (`dit_flow/geometry.py`, `dit_flow/data.py`)
+
+Instead of predicting raw pixel coordinates or discrete Sequence Pairs, the model operates in a **canonical normalized frame** (`Frame`: pin-weighted median origin and scale-normalized coordinates) and diffuses 3 continuous degrees of freedom per block:
+
+$$s_i = (c_{x,i},\ c_{y,i},\ \log r_i), \quad r_i = \frac{w_i}{h_i}$$
+
+Hard constraints are enforced **by construction** via `project_state()` at both training and every ODE sampling step (yielding `0` MIB/fixed/preplaced violations):
+- **Soft blocks**: $w_i = \sqrt{a_i e^{\log r_i}},\ h_i = \sqrt{a_i e^{-\log r_i}}$ (exact target area).
+- **Fixed-shape blocks**: $\log r_i$ locked to `fixed_log_r` so $(w_i, h_i)$ never drifts.
+- **Preplaced blocks**: $(c_{x,i}, c_{y,i}, \log r_i)$ pinned to ground truth across all $t \in [0, 1]$ (inpainting-style).
+- **MIB groups**: $\log r_i$ is synchronized across all members of each free MIB group (and scaled by $\sqrt{|g|}$ in `sample_prior` to preserve unit variance).
+
+### 2. Pair-Biased DiT Backbone (`dit_flow/model.py`)
+
+FloorSet circuits have $N \in [21, 120]$ blocks, making dense $N \times N$ all-to-all attention tractable and avoiding sparse-GNN oversmoothing or blind collisions between unconnected blocks.
+
+| Preset | `d_model` | `n_heads` | `n_layers` | `d_pair` |
+|---|---:|---:|---:|---:|
+| `small` | 128 | 4 | 4 | 32 |
+| `base` *(default ckpt)* | 256 | 8 | 8 | 48 |
+| `large` | 384 | 8 | 12 | 64 |
+
+- **Dynamic Geometry Recomputation (`_compute_dynamic_geometry`)**: At every forward pass $(x_t, t)$ (and optionally for self-conditioning $\hat{x}_1^{\text{sc}}$), the model recomputes:
+  - **Node features** (`NODE_STATIC_DIM=40` + `NODE_DYN_SINGLE_DIM=15` $\times 2 + 1$ with self-cond): normalized `(cx, cy, log_r, w, h)`, signed distances to the 4 pin-box walls `(d_xL, d_xR, d_yB, d_yT)`, exact `p2b` and `b2b` HPWL subgradients $\sum w \cdot \text{sign}(\Delta c)$, and per-block total/relative overlap area.
+  - **Pair features** (`PAIR_STATIC_DIM=10` + `PAIR_DYN_SINGLE_DIM=12` $\times 2$): static `b2b` weights, same-cluster / same-MIB indicators, plus dynamic `(dx, dy, dist, gap_x, gap_y, ov_x, ov_y, ov_area, is_ov, abut_score, repulse_x, repulse_y)`.
+  - **Global conditioning** (`GLOBAL_COND_DIM=13`) + sinusoidal time embedding $t$.
+- **`PairBiasedDiTBlock`**:
+  - **AdaLN-Zero** modulation (`shift, scale, gate`) for both attention and FFN.
+  - **QK-Norm** (`RMSNorm` per head) + **Pair Attention Bias** (`[B, H, N, N]` added to attention logits) + **Pair Value Aggregation** (`einsum("bhij,bijhd->bihd", attn, pair_v)` projected and summed with node attention output).
+  - **SwiGLU** feed-forward network.
+  - Predicts residual $\Delta s$ added to $x_t$ and projected via `project_state()` to produce clean state $\hat{x}_1$.
+
+### 3. Three-Stage Training (`dit_flow/flow.py`, `dit_flow/physics_loss.py`, `dit_flow/train.py`, `dit_flow/self_distill.py`)
+
+1. **Stage 1 — Rectified Flow Pretraining (`--mode stage1`)**
+   - Linear interpolation $x_t = (1 - t) x_0 + t x_1$ with $x_1$-prediction, 80% logit-normal + 20% uniform $t$ sampling, and 50% self-conditioning.
+   - Hybrid L2 + Smooth-L1 loss computed strictly on free coordinates (`mask & ~is_preplaced` for `xy`, `mask & ~is_fixed_shape` for `log_r`).
+2. **Stage 2 — Differentiable Physics Fine-Tuning (`--mode stage2`)**
+   - Combines FM anchor loss with `DifferentiablePhysicsLoss`: exact differentiable `b2b` + `p2b` HPWL, log-sum-exp smooth bounding-box area, pairwise overlap penalty, linear boundary wall-distance loss, and Prim-MST cluster compactness (with optional short unrolled ODE steps).
+3. **Stage 3 — Best-of-$N$ Self-Distillation (`dit_flow/self_distill.py`)**
+   - Runs Best-of-$N$ ODE + legalizer + SA on hard/large-$N$ graphs to collect feasible, low-cost winner layouts, then distills the Stage 2 model toward those high-quality modes.
+
+### 4. Inference, Dual-Path Legalization & Light-SA (`iccad2026contest/my_optimizer_dit.py`, `dit_flow/legalizer.py`)
+
+1. **Parallel Best-of-$K$ + Exact D4 TTA**: Half of the $K$ samples run in the canonical orientation and half under D4 symmetries (`flip_x`, `flip_y`, `transpose`), integrated via 15-step Heun ODE (`time_power=1.5`) and mapped back with `inv_d4_state()`.
+2. **Dual-Path Legalization**:
+   - **Wall-Pinned Continuous Legalizer** (`continuous_wall_legalize_batch`): 180-step Adam optimization in continuous space to eliminate residual overlap and align boundary/cluster blocks without destroying the DiT's global topology.
+   - **Corner-Packing Legalizer** (`legalize_layout`): Topology-preserving Bottom-Left / Boundary-Wave constructive legalization on selected candidates.
+3. **Proxy Ranking & Targeted Light-SA**: `fast_eval_proxy` scores all legalized candidates; the top-2 distinct candidates (`top_sa=2`) undergo a short 200-step local SA polish (`refine_layout_sa`) before returning the best feasible layout.
 
 ---
 
