@@ -1,14 +1,93 @@
-<!-- 课程项目导引：以下为 upstream 官方 README，课程项目说明见 docs/ -->
-> **课程项目说明（VLSI CAD Fall 2026）**
-> 本仓库基于 [IntelLabs/FloorSet](https://github.com/IntelLabs/FloorSet)，用于 ICCAD 2026
-> Problem C 的课程项目，在官方代码上加入我们的方法（模仿学习位置先验 + 构造式打包 +
-> SA 精修）。**项目文档、环境/数据准备、复现步骤与实验结论见
-> [`docs/README.md`](./docs/README.md)。**
->
-> 目录说明：`docs/` 项目文档 · `ml_baseline/` 我们的 GNN 位置预测 · `experiments/`
-> 分析与数据复现脚本 · `iccad2026contest/my_optimizer{,_v2,_v3}.py` 我们的布图求解器。
+<!-- Project Overview: Our ICCAD 2026 solution sits at the top; the upstream IntelLabs/FloorSet README follows below. -->
+
+# FloorSet (ICCAD 2026 Problem C): Pair-Biased DiT + Flow Matching + Light-SA
+
+This repository is built on [IntelLabs/FloorSet](https://github.com/IntelLabs/FloorSet) for **ICCAD 2026 CAD Contest Problem C (Data-Driven SoC Floorplanning)**. Our main solver replaces the earlier GNN + constructive-packing pipeline with a **Pair-Biased Diffusion Transformer (DiT) + Rectified Flow Matching** generator, followed by **D4 test-time augmentation, wall-pinned continuous legalization, and targeted light-SA repair**.
 
 ---
+
+## Method Overview
+
+1. **Hard-Constraint-Aware Continuous Representation (`dit_flow/geometry.py`, `dit_flow/data.py`)**
+   - Diffuses 3 continuous variables per block in normalized frame coordinates: `(cx, cy, log(w/h))`.
+   - Hard constraints are enforced by parameterization across training and inference (`0` MIB violations):
+     - **Soft blocks**: $w = \sqrt{a e^{\log r}},\ h = \sqrt{a e^{-\log r}}$ (exact target area).
+     - **MIB groups**: shared `log(w/h)` across group members.
+     - **Fixed blocks**: locked `(w, h)`, only `(cx, cy)` diffused.
+     - **Preplaced blocks**: pinned at ground-truth `(x, y, w, h)` across all flow timesteps.
+2. **Pair-Biased DiT + Flow Matching (`dit_flow/model.py`, `dit_flow/flow.py`, `dit_flow/physics_loss.py`)**
+   - Full self-attention Transformer with AdaLN-Zero timestep conditioning and $N \times N$ pairwise attention bias encoding static netlist/group topology (`b2b`, same-cluster, same-MIB) and dynamic geometric relations (relative offsets, edge gaps, pairwise overlap).
+   - Trained with $x_1$-prediction Rectified Flow (Stage 1), differentiable physics fine-tuning (Stage 2: HPWL, bbox area, overlap, linear boundary distance, and cluster compactness), and **Best-of-N self-distillation** (`dit_flow/self_distill.py`).
+3. **Inference, Continuous Legalization & Light-SA (`iccad2026contest/my_optimizer_dit.py`, `dit_flow/legalizer.py`)**
+   - Parallel Best-of-$K$ Heun ODE sampling (15 steps) with **exact D4 symmetry TTA** (and optional late-ODE physics guidance / RePaint).
+   - **Wall-pinned continuous legalizer**: Adam-based overlap removal and boundary/cluster alignment near the DiT output, followed by topology-preserving corner-packing legalization.
+   - **Targeted light-SA**: short 200-step local SA polish on the top proxy candidates (`top_sa=2`) with official hard-constraint verification.
+
+---
+
+## Validation Results (`val100` / `LiteTensorDataTest`, 100 cases)
+
+Following `AGENTS.md`, primary comparisons report **Quality Cost (`RuntimeFactor = 1.0`)**.
+
+| Method / Stage | Quality Cost (`total_score`, R=1.0) | Avg Cost (R=1.0) | Feasible | `hpwl_gap` | `area_gap` | `V_rel` | Avg Runtime |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Previous baseline (`my_optimizer_v2`, GNN + SA) | 2.2470 | 2.3032 | 100/100 | — | — | — | 9.68s |
+| DiT Stage 1 (`K=8`, corner legalizer, `sa=0`) | 1.4993 | 1.5067 | 100/100 | 0.2063 | 0.3541 | 0.0792 | 1.59s |
+| DiT Wave 1 (`K=8`, TTA + wall-pinned leg, `sa=200`) | 1.2833 | 1.2619 | 100/100 | 0.0545 | 0.1823 | 0.0583 | 5.49s |
+| DiT Wave 2 (`K=8`, Stage 2 + self-distill, `sa=200`) | 1.2672 | 1.2563 | 100/100 | 0.0493 | 0.1762 | 0.0586 | 4.65s |
+| **DiT Wave 2 (`K=16`, TTA + wall-pinned leg, `sa=200`)** | **1.2629** | **1.2456** | **100/100** | **0.0416** | **0.1672** | **0.0580** | **5.05s** |
+
+---
+
+## Quick Start
+
+### 1. Environment
+```bash
+# Using uv (recommended, matches pyproject.toml / uv.lock)
+uv sync
+
+# Or with pip
+pip install -r requirements.txt
+```
+
+### 2. Model Weights
+Model checkpoints (`~154 MB`) are excluded from git (`outputs/` is in `.gitignore`). Place your trained checkpoint (e.g., downloaded from GitHub Releases) at `outputs/dit_flow/best.pt` or pass `--ckpt` / `FLOORSET_DIT_CKPT`.
+
+### 3. Evaluation
+```bash
+# Evaluate with the DiT harness on official val100 (Quality Cost, R=1.0)
+python dit_flow/eval_harness.py \
+  --ckpt outputs/dit_base_self_distill/best.pt \
+  --split val100 --k 16 --tta 1 --cont-leg 1 --sa-steps 200 --device cuda
+
+# Or run through the contest evaluator
+FLOORSET_DIT_CKPT=outputs/dit_base_self_distill/best.pt \
+  python iccad2026contest/iccad2026_evaluate.py --evaluate iccad2026contest/my_optimizer_dit.py
+```
+
+### 4. Training & Unit Tests
+```bash
+# Stage 1 (Flow Matching) -> Stage 2 (Physics fine-tuning) -> Best-of-N self-distillation
+python dit_flow/train.py --mode stage1 --preset base --data-root LiteTensorDataSubset/floorset_lite --out-dir outputs/dit_base_stage1
+python dit_flow/train.py --mode stage2 --preset base --init-ckpt outputs/dit_base_stage1/best.pt --out-dir outputs/dit_base_stage2
+python dit_flow/self_distill.py --phase all --init-ckpt outputs/dit_base_stage2/best.pt --out-dir outputs/dit_base_self_distill
+
+# Run dit_flow unit tests
+python -m unittest discover -s dit_flow/tests
+```
+
+---
+
+## Repository Layout
+- `dit_flow/` — Pair-Biased DiT model, Flow Matching sampler, differentiable physics loss, continuous & corner-packing legalizers, self-distillation, evaluation harness, and unit tests.
+- `iccad2026contest/my_optimizer_dit.py` — Contest-compatible `FloorplanOptimizer` wrapper for the DiT + Flow Matching + Light-SA solver.
+- `iccad2026contest/my_optimizer{,_v2}.py` & `ml_baseline/` — Earlier GNN + constructive packing + SA baselines.
+- `experiments/` — Profiling, SA trace, and solver ablation scripts.
+- `design/` & `docs/` — Design briefs and earlier project notes.
+
+---
+
+<!-- Upstream IntelLabs/FloorSet README below -->
 
 ### FloorSet - a VLSI Floorplanning Dataset with Design Constraints of Real-World SoCs
 
