@@ -253,7 +253,7 @@ def main():
     ap.add_argument("--data", default=str(DEFAULT_DATA))
     ap.add_argument("--out", default=str(DEFAULT_OUT))
     ap.add_argument("--max-samples", type=int, default=15000)
-    ap.add_argument("--epochs", type=int, default=60)
+    ap.add_argument("--epochs", type=int, default=20)
     ap.add_argument("--time-budget", type=float, default=2400.0,
                     help="seconds for phase (b)")
     ap.add_argument("--overfit-only", action="store_true")
