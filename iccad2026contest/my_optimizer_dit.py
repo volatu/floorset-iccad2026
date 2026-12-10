@@ -313,6 +313,40 @@ class MyDiTOptimizer(FloorplanOptimizer):
             )
             candidates.extend(cont_cands)
 
+        # Fixed-outline variants: freeze the die at the raw ODE bbox so the
+        # push-apart legalizer cannot inflate area_gap. Infeasible outlines
+        # are simply outranked by the proxy selection below.
+        outline_scales = [float(s) for s in os.environ.get(
+            "FLOORSET_OUTLINE_SCALES", "1.0,1.02,1.04,1.08").split(",")
+            if s.strip()]
+        if self.use_continuous_leg and outline_scales and os.environ.get(
+                "FLOORSET_FIXED_OUTLINE", "1") != "0":
+            for sc in outline_scales:
+                try:
+                    fo_cands = continuous_wall_legalize_batch(
+                        x1_canon, base_item, area_np, con_np, b2b_np, p2b_np,
+                        pins_np, target_pos_np=tpos_np,
+                        n_steps=self.cont_steps,
+                        wall_mode="fixed", outline_scale=sc,
+                    )
+                except Exception as e:
+                    if self.verbose:
+                        print(f"[fixed-outline] scale={sc} failed: {e}")
+                    continue
+                candidates.extend(fo_cands)
+                # Progressive relaxation: stop at the tightest scale that
+                # yields at least one feasible (zero-overlap) candidate.
+                feasible_any = False
+                for c in fo_cands:
+                    ev = fast_eval_proxy(
+                        np.asarray(c, dtype=np.float64), area_np, con_np,
+                        b2b_np, p2b_np, pins_np, target_pos=tpos_np)
+                    if ev["is_feasible"]:
+                        feasible_any = True
+                        break
+                if feasible_any:
+                    break
+
         if self.use_continuous_leg and k_samples > 1:
             raw_pack = [0, 1] + ([k_canon, k_canon + 1] if k_canon < k_samples else [])
             pack_indices: List[int] = []
