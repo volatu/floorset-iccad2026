@@ -2277,6 +2277,22 @@ def _normalize_con_and_tpos(
     return area_arr, con_n, tpos
 
 
+def _shape_already_matches(w0: float, h0: float, wt: float, ht: float,
+                           tol: float = 1e-5) -> bool:
+    """True when dims differ only by float noise below scoring precision.
+
+    The official MIB metric rounds (w, h) to 4 decimals, so shapes that agree
+    to that precision are already compliant. Re-writing them from a group
+    mean (rounded to 6 decimals) perturbs shared edges by a few 1e-6 and
+    turns exact abutments into sliver overlaps, which forces the global
+    re-packing path and inflates the floorplan bbox by 20-45%.
+    """
+    if abs(w0 - wt) > tol or abs(h0 - ht) > tol:
+        return False
+    return (round(float(w0), 4), round(float(h0), 4)) == (
+        round(float(wt), 4), round(float(ht), 4))
+
+
 def _apply_stage_a_shape_lock(
     pos: np.ndarray,
     area_arr: np.ndarray,
@@ -2327,8 +2343,9 @@ def _apply_stage_a_shape_lock(
                     continue
                 a_m = float(area_arr[m_idx])
                 if a_m <= 0 or abs(tw * th - a_m) / a_m <= AREA_TOLERANCE:
-                    w[m_idx] = tw
-                    h[m_idx] = th
+                    if not _shape_already_matches(w[m_idx], h[m_idx], tw, th):
+                        w[m_idx] = tw
+                        h[m_idx] = th
                     is_fixed_shape[m_idx] = True
         else:
             a_grp = area_arr[grp_idx]
@@ -2346,8 +2363,10 @@ def _apply_stage_a_shape_lock(
                     gw_r, gh_r = round(gw, 6), round(gh, 6)
                     if gw_r > 0 and gh_r > 0 and np.all(np.abs(gw_r * gh_r - a_grp) / a_grp <= 0.0099):
                         gw, gh = gw_r, gh_r
-                    w[grp_idx] = gw
-                    h[grp_idx] = gh
+                    for m_idx in grp_idx:
+                        if not _shape_already_matches(w[m_idx], h[m_idx], gw, gh):
+                            w[m_idx] = gw
+                            h[m_idx] = gh
                     mib_free_groups.append((grp_idx, mean_a))
                     continue
 
