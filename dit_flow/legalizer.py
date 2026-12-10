@@ -2545,8 +2545,19 @@ def continuous_wall_legalize_batch(
     n_steps: int = 180,
     lr_x: float = 0.03,
     lr_w: float = 0.015,
+    wall_mode: str = "free",
+    outline_scale: float = 1.0,
 ) -> List[List[Tuple[float, float, float, float]]]:
-    """Batch-parallel Wall-Pinned Box-Constrained Continuous Legalizer (float32 Adam + float64 polish)."""
+    """Batch-parallel Wall-Pinned Box-Constrained Continuous Legalizer (float32 Adam + float64 polish).
+
+    wall_mode:
+      "free"  -- walls are optimized jointly with block positions (legacy).
+      "fixed" -- walls are frozen at the raw ODE layout's bbox (scaled by
+                 ``outline_scale`` around its center). This prevents the
+                 push-apart expansion that inflates area_gap; if the outline
+                 is too tight to remove all overlaps, the candidate simply
+                 stays infeasible and the caller's selection drops it.
+    """
     import torch
     import torch.nn.functional as F
 
@@ -2688,6 +2699,21 @@ def continuous_wall_legalize_batch(
             walls_init[:, 2] = torch.minimum(walls_init[:, 2], p_yb - 0.01)
             walls_init[:, 3] = torch.maximum(walls_init[:, 3], p_yt + 0.01)
 
+        walls_fixed: Optional["torch.Tensor"] = None
+        if wall_mode == "fixed":
+            # Freeze the die at the raw ODE bbox (optionally relaxed by scale).
+            sc = float(outline_scale)
+            hx_f = 0.5 * (xr0 - xl0).clamp_min(1e-2) * sc
+            hy_f = 0.5 * (yt0 - yb0).clamp_min(1e-2) * sc
+            walls_fixed = torch.stack(
+                [cx_w - hx_f, cx_w + hx_f, cy_w - hy_f, cy_w + hy_f], dim=-1
+            )
+            if has_p:
+                walls_fixed[:, 0] = torch.minimum(walls_fixed[:, 0], p_xl)
+                walls_fixed[:, 1] = torch.maximum(walls_fixed[:, 1], p_xr)
+                walls_fixed[:, 2] = torch.minimum(walls_fixed[:, 2], p_yb)
+                walls_fixed[:, 3] = torch.maximum(walls_fixed[:, 3], p_yt)
+
         bcx0, bcy0 = b0[..., 0], b0[..., 1]
         h_b2b0 = 0.5 * (
             b2b_w * ((bcx0.unsqueeze(2) - bcx0.unsqueeze(1)).abs() + (bcy0.unsqueeze(2) - bcy0.unsqueeze(1)).abs())
@@ -2710,13 +2736,11 @@ def continuous_wall_legalize_batch(
             clust_groups_idx.append(g_members)
 
     x_param = xs0.clone().detach().requires_grad_(True)
-    walls_param = walls_init.clone().detach().requires_grad_(True)
-    opt = torch.optim.Adam(
-        [
-            {"params": [x_param], "lr": lr_x},
-            {"params": [walls_param], "lr": lr_w},
-        ]
-    )
+    walls_param = walls_init.clone().detach().requires_grad_(wall_mode != "fixed")
+    param_groups = [{"params": [x_param], "lr": lr_x}]
+    if wall_mode != "fixed":
+        param_groups.append({"params": [walls_param], "lr": lr_w})
+    opt = torch.optim.Adam(param_groups)
 
     def _proj(xp: "torch.Tensor", wp: "torch.Tensor") -> Tuple["torch.Tensor", ...]:
         xs = project_state(xp, mask, is_prep, is_fix, fxy, flr, mib_free)
@@ -2725,10 +2749,14 @@ def continuous_wall_legalize_batch(
 
         max_w = w.max(dim=1).values
         max_h = h.max(dim=1).values
-        XL = torch.minimum(wp[:, 0], p_xl) if has_p else wp[:, 0]
-        XR = torch.maximum(wp[:, 1], p_xr) if has_p else wp[:, 1]
-        YB = torch.minimum(wp[:, 2], p_yb) if has_p else wp[:, 2]
-        YT = torch.maximum(wp[:, 3], p_yt) if has_p else wp[:, 3]
+        if walls_fixed is not None:
+            XL, XR, YB, YT = (walls_fixed[:, 0], walls_fixed[:, 1],
+                              walls_fixed[:, 2], walls_fixed[:, 3])
+        else:
+            XL = torch.minimum(wp[:, 0], p_xl) if has_p else wp[:, 0]
+            XR = torch.maximum(wp[:, 1], p_xr) if has_p else wp[:, 1]
+            YB = torch.minimum(wp[:, 2], p_yb) if has_p else wp[:, 2]
+            YT = torch.maximum(wp[:, 3], p_yt) if has_p else wp[:, 3]
         XR = torch.maximum(XR, XL + max_w + 1e-3)
         YT = torch.maximum(YT, YB + max_h + 1e-3)
 
@@ -2758,7 +2786,8 @@ def continuous_wall_legalize_batch(
         frac = step / float(max(1, total_steps - 1))
         lr_mult = 0.03 + 0.97 * 0.5 * (1.0 + math.cos(math.pi * frac))
         opt.param_groups[0]["lr"] = lr_x * lr_mult
-        opt.param_groups[1]["lr"] = lr_w * lr_mult
+        if len(opt.param_groups) > 1:
+            opt.param_groups[1]["lr"] = lr_w * lr_mult
 
         opt.zero_grad(set_to_none=True)
         cx, cy, w, h, XL, XR, YB, YT = _proj(x_param, walls_param)
